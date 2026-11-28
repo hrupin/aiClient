@@ -1,6 +1,8 @@
 package `in`.hrup.aiclient.infrastructure.providers.xai
 
+import `in`.hrup.aiclient.AiProviderId
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
+import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolCalling
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolDialect
 import `in`.hrup.aiclient.infrastructure.providers.text.hasToolConversation
@@ -40,7 +42,7 @@ class XaiResponsesProvider internal constructor(
         return AiToolCapabilities(structuredOutput = true, nativeToolCalling = native, streamingToolCalling = native)
     }
 
-    private val http = TextProviderHttp("xAI", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens)
+    private val http = TextProviderHttp("xAI", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens, AiProviderId.XAI)
     private val metadataTypes = setOf("reasoning")
 
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
@@ -68,6 +70,7 @@ class XaiResponsesProvider internal constructor(
         val input = textMessages(http.provider, ::responsesContent)
         return XaiRequest(
             maxOutputTokens = http.maxOutputTokens,
+            reasoning = http.reasoningEffort(this)?.let(::ResponsesReasoning),
             model = model.id,
             input = input,
             store = if (input.any { it.content is JsonArray }) false else null,
@@ -83,6 +86,7 @@ private data class XaiRequest(
     val text: XaiText? = null,
     val stream: Boolean = false,
     @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
+    val reasoning: ResponsesReasoning? = null,
     val store: Boolean? = null,
 )
 

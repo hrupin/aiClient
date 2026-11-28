@@ -132,6 +132,9 @@ internal class ResponsesToolCalling(
             })
             if (streaming) put("stream", true)
             http.maxOutputTokens?.let { put("max_output_tokens", it) }
+            http.reasoningEffort(request)?.let { effort ->
+                put("reasoning", buildJsonObject { put("effort", effort) })
+            }
             if (dialect.storeParameter) put("store", false)
             if (dialect.encryptedReasoning) put("include", buildJsonArray { add(JsonPrimitive("reasoning.encrypted_content")) })
             val hostedTools = builtInTools(request.model)

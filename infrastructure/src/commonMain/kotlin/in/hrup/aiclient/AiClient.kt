@@ -10,6 +10,7 @@ import `in`.hrup.aiclient.infrastructure.providers.deepseek.DeepSeekResponsesPro
 import `in`.hrup.aiclient.infrastructure.providers.kimi.KimiChatProvider
 import `in`.hrup.aiclient.infrastructure.providers.openai.OpenAiResponsesProvider
 import `in`.hrup.aiclient.infrastructure.providers.perplexity.PerplexityAgentProvider
+import `in`.hrup.aiclient.infrastructure.providers.text.validatedReasoningEffort
 import `in`.hrup.aiclient.infrastructure.providers.xai.XaiResponsesProvider
 import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiChatProvider
 import `in`.hrup.aiclient.model.conversation.AiContentPart
@@ -80,7 +81,8 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
     ): AiResponse {
         val capture = HttpExchangeCapture()
         val adapter = adapter(provider, HttpTransport(httpClient, capture))
-        return adapter.generateWithMcpTools(request, mcpDiscovery.discover(mcpTools), config.mcpToolOptions)
+        val effectiveRequest = request.withReasoningDefault(provider)
+        return adapter.generateWithMcpTools(effectiveRequest, mcpDiscovery.discover(mcpTools), config.mcpToolOptions)
             .withRequestDetails(provider, request, capture)
     }
 
@@ -102,13 +104,21 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
         return flow {
             val capture = HttpExchangeCapture()
             val adapter = adapter(provider, HttpTransport(httpClient, capture))
-            adapter.streamWithMcpTools(request, mcpDiscovery.discover(selection), config.mcpToolOptions).collect { event ->
+            val effectiveRequest = request.withReasoningDefault(provider)
+            adapter.streamWithMcpTools(effectiveRequest, mcpDiscovery.discover(selection), config.mcpToolOptions).collect { event ->
                 emit(when (event) {
                     is AiStreamEvent.Completed -> event.copy(response = event.response.withRequestDetails(provider, request, capture))
                     else -> event
                 })
             }
         }
+    }
+
+    private fun AiRequest.withReasoningDefault(provider: AiProviderId): AiRequest {
+        val effort = reasoningEffort ?: config.providers[provider]?.reasoningEffort ?: return this
+        val effective = if (reasoningEffort == effort) this else copy(reasoningEffort = effort)
+        effective.validatedReasoningEffort(provider)
+        return effective
     }
 
     private fun AiResponse.withRequestDetails(

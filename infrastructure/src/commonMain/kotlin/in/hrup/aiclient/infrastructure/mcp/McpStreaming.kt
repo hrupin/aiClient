@@ -8,8 +8,15 @@ import `in`.hrup.aiclient.model.generation.AiStreamEvent
 import `in`.hrup.aiclient.model.generation.AiUsage
 import `in`.hrup.aiclient.provider.AiProvider
 import `in`.hrup.aiclient.provider.StreamingAiProvider
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 internal class McpStreamRound(val response: AiResponse, val events: List<AiStreamEvent>)
+
+internal class McpRoundContext(val number: Int) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<McpRoundContext>
+}
 
 internal class McpModelTurns(
     private val provider: AiProvider,
@@ -20,10 +27,15 @@ internal class McpModelTurns(
         provider as? StreamingAiProvider ?: throw McpException("Tool session does not support streaming")
     } else null
 
-    suspend fun plan(request: AiRequest): AiResponse =
-        options.timed("MCP tool selection") { provider.generate(request) }
+    private var modelRequests = 0
 
-    suspend fun buffered(request: AiRequest): McpStreamRound = options.timed("AI tool generation") {
+    private suspend fun <T : Any> modelTurn(operation: String, generate: suspend () -> T): T =
+        withContext(McpRoundContext(++modelRequests)) { options.timed(operation, generate) }
+
+    suspend fun plan(request: AiRequest): AiResponse =
+        modelTurn("MCP tool selection") { provider.generate(request) }
+
+    suspend fun buffered(request: AiRequest): McpStreamRound = modelTurn("AI tool generation") {
         if (streaming == null) {
             McpStreamRound(provider.generate(request), emptyList())
         } else {
@@ -48,7 +60,7 @@ internal class McpModelTurns(
         return round.response
     }
 
-    suspend fun final(request: AiRequest): AiResponse = options.timed("AI final generation") {
+    suspend fun final(request: AiRequest): AiResponse = modelTurn("AI final generation") {
         val response = if (streaming == null) provider.generate(request) else {
             streaming.readMcpRound(request) { event ->
                 if (event is AiStreamEvent.OutputItemCompleted && event.item is AiToolCall) {

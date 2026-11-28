@@ -1,5 +1,6 @@
 package `in`.hrup.aiclient.infrastructure.providers.openai
 
+import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -11,6 +12,7 @@ internal data class ResponsesRequest(
     val input: List<ResponsesInputMessage>,
     val stream: Boolean = false,
     @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
+    val reasoning: ResponsesReasoning? = null,
     val text: ResponsesText? = null,
 )
 

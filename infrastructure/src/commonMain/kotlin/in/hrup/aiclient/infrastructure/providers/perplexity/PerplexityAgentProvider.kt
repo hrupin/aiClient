@@ -66,6 +66,7 @@ class PerplexityAgentProvider internal constructor(
     }
 
     private fun AiRequest.toPayload(structured: JsonStructuredOutput?): PerplexityRequest {
+        http.reasoningEffort(this)
         val input = textMessages(http.provider, ::responsesContent)
         return PerplexityRequest(
             maxOutputTokens = http.maxOutputTokens,

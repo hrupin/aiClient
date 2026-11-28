@@ -1,8 +1,14 @@
 package `in`.hrup.aiclient
 
+import `in`.hrup.aiclient.infrastructure.mcp.McpToolOptions
+import `in`.hrup.aiclient.infrastructure.mcp.McpToolStrategy
 import `in`.hrup.aiclient.infrastructure.structured.parseJsonResponseFormat
 import `in`.hrup.aiclient.model.conversation.AiContentPart
 import `in`.hrup.aiclient.model.conversation.AiMessage
+import `in`.hrup.aiclient.model.conversation.AiRole
+import `in`.hrup.aiclient.model.generation.AiModel
+import `in`.hrup.aiclient.model.generation.AiRequest
+import `in`.hrup.aiclient.model.generation.ReasoningEffort
 import `in`.hrup.aiclient.model.generation.AiStreamEvent
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -43,7 +49,7 @@ class AiClientTest {
     }
 
     @Test
-    fun passesConfiguredOutputBudgetToEveryTextProviderInBothModes() = runBlocking {
+    fun passesConfiguredOutputBudgetAndReasoningToTextProvidersInBothModes() = runBlocking {
         val message = """{"type":"message","content":[{"type":"output_text","text":"Done"}]}"""
         val responses = """{"status":"completed","output":[$message]}"""
         val chat = """{"choices":[{"finish_reason":"stop","message":{"content":"Done"}}]}"""
@@ -51,12 +57,22 @@ class AiClientTest {
             val usesChat = provider == AiProviderId.ZAI || provider == AiProviderId.KIMI
             val tokenField = if (usesChat) "max_tokens" else "max_output_tokens"
             for (budget in listOf(null, 4096)) {
+                val defaultEffort = ReasoningEffort.HIGH.takeIf { budget != null && provider != AiProviderId.PERPLEXITY }
                 var calls = 0
                 HttpClient(MockEngine { request ->
                     val body = assertIs<OutgoingContent.ByteArrayContent>(request.body).bytes().decodeToString()
                     val payload = Json.parseToJsonElement(body).jsonObject
                     assertEquals(budget?.let(::JsonPrimitive), payload[tokenField], provider.name)
                     assertFalse((if (usesChat) "max_output_tokens" else "max_tokens") in payload)
+                    val expected = if (calls == 0) defaultEffort else defaultEffort?.let { ReasoningEffort.LOW }
+                    if (usesChat) {
+                        assertEquals(expected?.let { JsonPrimitive(it.name.lowercase()) }, payload["reasoning_effort"], provider.name)
+                        assertFalse("reasoning" in payload)
+                    } else {
+                        assertEquals(expected?.let { JsonPrimitive(it.name.lowercase()) }, payload["reasoning"]?.jsonObject?.get("effort"), provider.name)
+                        if (expected == null) assertFalse("reasoning" in payload)
+                        assertFalse("reasoning_effort" in payload)
+                    }
                     when (calls++) {
                         0 -> {
                             assertFalse("stream" in payload)
@@ -77,10 +93,15 @@ class AiClientTest {
                 }).use { http ->
                     val client = AiClient(http, AiClientConfig(
                         defaultProvider = provider,
-                        providers = mapOf(provider to AiProviderConfig(apiKey = "test", maxOutputTokens = budget)),
+                        providers = mapOf(provider to AiProviderConfig(apiKey = "test", maxOutputTokens = budget, reasoningEffort = defaultEffort)),
                     ))
                     assertEquals("Done", client.generate("Hello").content)
-                    val final = assertIs<AiStreamEvent.Completed>(client.stream("Hello").toList().last())
+                    val request = AiRequest(
+                        AiModel(provider.defaultModelId),
+                        listOf(AiMessage(AiRole.USER, listOf(AiContentPart.Text("Hello")))),
+                        reasoningEffort = defaultEffort?.let { ReasoningEffort.LOW },
+                    )
+                    val final = assertIs<AiStreamEvent.Completed>(client.stream(request).toList().last())
                     assertEquals("Done", final.response.content)
                     assertEquals(2, calls)
                 }
@@ -92,6 +113,63 @@ class AiClientTest {
     fun rejectsNonpositiveOutputBudgets() {
         assertFailsWith<IllegalArgumentException> { AiProviderConfig(maxOutputTokens = 0) }
         assertFailsWith<IllegalArgumentException> { AiProviderConfig(maxOutputTokens = -1) }
+    }
+
+    @Test
+    fun rejectsInvalidReasoningEffortBeforeDiscoveryAndDoesNotValidateAnOverriddenDefault() = runBlocking {
+        HttpClient(MockEngine { call ->
+            assertEquals("api.z.ai", call.url.host)
+            val payload = Json.parseToJsonElement(
+                assertIs<OutgoingContent.ByteArrayContent>(call.body).bytes().decodeToString(),
+            ).jsonObject
+            assertEquals(JsonPrimitive("low"), payload["reasoning_effort"])
+            respond("""{"choices":[{"finish_reason":"stop","message":{"content":"Done"}}]}""")
+        }).use { http ->
+            val client = AiClient(http, AiClientConfig(
+                defaultProvider = AiProviderId.ZAI,
+                providers = mapOf(AiProviderId.ZAI to AiProviderConfig(apiKey = "test", reasoningEffort = ReasoningEffort.MEDIUM)),
+            ))
+            val invalid = assertFailsWith<IllegalArgumentException> {
+                client.generate("Hello", mcpTools = mapOf("undiscovered" to setOf("lookup")))
+            }
+            assertTrue("Supported levels: low, high, max" in invalid.message.orEmpty())
+            val request = AiRequest(
+                AiModel("glm-5.3"),
+                listOf(AiMessage(AiRole.USER, listOf(AiContentPart.Text("Hello")))),
+                reasoningEffort = ReasoningEffort.LOW,
+            )
+            assertEquals("Done", client.generate(request).content)
+            val unsupported = assertFailsWith<IllegalArgumentException> {
+                client.stream(request.copy(model = AiModel("glm-4.6"))).toList()
+            }
+            assertTrue("not supported for model glm-4.6" in unsupported.message.orEmpty())
+        }
+    }
+
+    @Test
+    fun validatesTheSelectedOpenAiModelAndTreatsNoneAsAnExplicitOverride() = runBlocking {
+        HttpClient(MockEngine { call ->
+            val payload = Json.parseToJsonElement(
+                assertIs<OutgoingContent.ByteArrayContent>(call.body).bytes().decodeToString(),
+            ).jsonObject
+            assertEquals("gpt-6-luna", payload.getValue("model").jsonPrimitive.content)
+            assertEquals(JsonPrimitive("none"), payload.getValue("reasoning").jsonObject["effort"])
+            respond("""{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Done"}]}]}""")
+        }).use { http ->
+            val client = AiClient(http, AiClientConfig(
+                providers = mapOf(AiProviderId.OPENAI to AiProviderConfig(apiKey = "test", reasoningEffort = ReasoningEffort.MAX)),
+            ))
+            val request = AiRequest(
+                AiModel("gpt-6-luna"),
+                listOf(AiMessage(AiRole.USER, listOf(AiContentPart.Text("Hello")))),
+                reasoningEffort = ReasoningEffort.NONE,
+            )
+            assertEquals("Done", client.generate(request).content)
+            val error = assertFailsWith<IllegalArgumentException> {
+                client.generate(request.copy(model = AiModel("gpt-6.2-astra")))
+            }
+            assertTrue("none is not supported for model gpt-6.2-astra" in error.message.orEmpty())
+        }
     }
 
     @Test
@@ -144,8 +222,9 @@ data: [DONE]
             } else {
                 assertEquals("ai.example", request.url.host)
                 assertEquals("Bearer provider-key", request.headers[HttpHeaders.Authorization])
-                assertEquals("override-model", payload.getValue("model").jsonPrimitive.content)
+                assertEquals("kimi-k3.1-pro", payload.getValue("model").jsonPrimitive.content)
                 assertEquals(JsonPrimitive(6144), payload["max_tokens"])
+                assertEquals(JsonPrimitive(if (streaming) "low" else "high"), payload["reasoning_effort"])
                 if (++providerCalls == 1) {
                     assertTrue("lookup" in payload.toString())
                     assertTrue("summarize" in payload.toString())
@@ -176,25 +255,33 @@ data: [DONE]
         }).use { http ->
             val client = AiClient(http, AiClientConfig(
                 defaultProvider = AiProviderId.KIMI,
-                providers = mapOf(AiProviderId.KIMI to AiProviderConfig("provider-key", "default-model", "https://ai.example", maxOutputTokens = 6144)),
+                providers = mapOf(AiProviderId.KIMI to AiProviderConfig(
+                    "provider-key", "default-model", "https://ai.example", maxOutputTokens = 6144,
+                    reasoningEffort = ReasoningEffort.HIGH,
+                )),
+                mcpToolOptions = McpToolOptions(strategy = McpToolStrategy.ITERATIVE_JSON),
                 mcpServers = mapOf("lookup-server" to McpServerConfig(
                     "https://mcp.example", mapOf("Authorization" to "Bearer mcp-auth"),
                 )),
             ))
             val mcpTools = mapOf("lookup-server" to setOf("lookup", "summarize"))
             val result = if (streaming) {
-                val flow = client.stream("Look up the result", model = "override-model", mcpTools = mcpTools)
+                val request = AiRequest(
+                    AiModel("kimi-k3.1-pro"), listOf(AiMessage(AiRole.USER, listOf(AiContentPart.Text("Look up the result")))),
+                    reasoningEffort = ReasoningEffort.LOW,
+                )
+                val flow = client.stream(request, mcpTools = mcpTools)
                 assertEquals(0, providerCalls)
                 assertIs<AiStreamEvent.Completed>(flow.toList().last()).response
             } else {
-                client.generate("Look up the result", model = "override-model", mcpTools = mcpTools)
+                client.generate("Look up the result", model = "kimi-k3.1-pro", mcpTools = mcpTools)
             }
             assertEquals(listOf(AiContentPart.Text("Done")), assertIs<AiMessage>(result.output.single()).content)
             assertEquals("Done", result.content)
             assertEquals(finalResponse, result.response)
             assertEquals(finalRequest, result.request)
             assertEquals("kimi", result.provider)
-            assertEquals("override-model", result.model)
+            assertEquals("kimi-k3.1-pro", result.model)
             assertEquals(22L, result.tokensSent)
             assertEquals(6L, result.tokensReceived)
             assertEquals(3, providerCalls)

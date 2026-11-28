@@ -1,5 +1,8 @@
 package `in`.hrup.aiclient.infrastructure.providers.text
 
+import `in`.hrup.aiclient.infrastructure.mcp.McpRoundContext
+import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiPartialToolCall
+import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiStreamLengthException
 import `in`.hrup.aiclient.infrastructure.structured.JsonStructuredOutput
 import `in`.hrup.aiclient.model.conversation.AiMessage
 import `in`.hrup.aiclient.model.conversation.AiRole
@@ -7,6 +10,7 @@ import `in`.hrup.aiclient.model.generation.AiRequest
 import `in`.hrup.aiclient.model.generation.AiResponse
 import `in`.hrup.aiclient.model.generation.AiStreamEvent
 import `in`.hrup.aiclient.model.generation.AiUsage
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.takeWhile
@@ -26,11 +30,13 @@ internal class ChatCompletionsText(
     private val supportsToolStreamParameter: Boolean = false,
     private val includeToolResultName: Boolean = false,
     private val maxContextBytes: Int? = null,
+    private val diagnoseZaiLength: Boolean = false,
 ) {
     private val toolHistory = ChatToolHistory(maxContextBytes, includeToolResultName)
 
     fun toolSession(maxContextBytes: Int) = ChatCompletionsText(
         http, nativeSchemaModels, allowsRemoteImageUrls, supportsToolStreamParameter, includeToolResultName, maxContextBytes,
+        diagnoseZaiLength,
     )
 
     suspend fun generate(request: AiRequest, normalizeStructured: ((String) -> String)? = null): AiResponse {
@@ -82,10 +88,12 @@ internal class ChatCompletionsText(
             }
             chunk.usage?.let { usage = it.toAiUsage() }
             for (choice in chunk.choices) {
-                if (finishReason != null || choice.index != 0) response.fail("Unexpected ${http.provider} streaming choice")
+                if ((finishReason != null && finishReason != "length") || choice.index != 0) {
+                    response.fail("Unexpected ${http.provider} streaming choice")
+                }
                 choice.delta?.refusal?.let { response.fail(it, "refusal") }
-                choice.finishReason?.let { reason ->
-                    if (reason != "stop" && reason != "tool_calls") {
+                choice.finishReason?.takeIf { finishReason != "length" }?.let { reason ->
+                    if (reason != "stop" && reason != "tool_calls" && !(diagnoseZaiLength && reason == "length")) {
                         response.fail("${http.provider} stream finished with $reason", reason)
                     }
                     finishReason = reason
@@ -107,6 +115,25 @@ internal class ChatCompletionsText(
                     }
                 }
             }
+        }
+        if (finishReason == "length") {
+            throw ZaiStreamLengthException(
+                model = request.model.id,
+                maxOutputTokens = payload.maxTokens,
+                reasoningEffort = request.reasoningEffort,
+                usage = usage,
+                mcpRound = currentCoroutineContext()[McpRoundContext]?.number,
+                doneReceived = done,
+                partialText = text.toString(),
+                partialToolCalls = toolDeltas?.calls().orEmpty().map { call ->
+                    ZaiPartialToolCall(
+                        index = checkNotNull(call.index),
+                        id = call.id,
+                        name = call.function?.name?.takeIf { it.isNotEmpty() },
+                        arguments = call.function?.arguments.orEmpty(),
+                    )
+                },
+            )
         }
         if (!done || finishReason == null) response.fail("${http.provider} stream ended before successful completion")
         val calls = toolDeltas?.calls().orEmpty()
@@ -152,6 +179,7 @@ internal class ChatCompletionsText(
             model.id,
             messages,
             maxTokens = http.maxOutputTokens,
+            reasoningEffort = http.reasoningEffort(this),
             tools = tools.map { it.toChatTool() }.takeIf { it.isNotEmpty() },
             toolChoice = "auto".takeIf { tools.isNotEmpty() },
             thinking = if (toolConversation && supportsToolStreamParameter) {
@@ -185,6 +213,7 @@ private data class ChatRequest(
     @SerialName("response_format") val responseFormat: ChatResponseFormat? = null,
     val stream: Boolean = false,
     @SerialName("max_tokens") val maxTokens: Int? = null,
+    @SerialName("reasoning_effort") val reasoningEffort: String? = null,
     val tools: List<JsonObject>? = null,
     @SerialName("tool_choice") val toolChoice: String? = null,
     @SerialName("tool_stream") val toolStream: Boolean? = null,

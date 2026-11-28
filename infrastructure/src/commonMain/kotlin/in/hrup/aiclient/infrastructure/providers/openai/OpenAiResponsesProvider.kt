@@ -1,6 +1,8 @@
 package `in`.hrup.aiclient.infrastructure.providers.openai
 
+import `in`.hrup.aiclient.AiProviderId
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
+import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolCalling
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolDialect
 import `in`.hrup.aiclient.infrastructure.providers.text.hasToolConversation
@@ -47,7 +49,7 @@ class OpenAiResponsesProvider internal constructor(
     private val transport: HttpTransport,
     private val apiKey: String,
     endpoint: String?,
-    private val maxOutputTokens: Int?,
+    maxOutputTokens: Int?,
 ) : StreamingAiProvider, AiToolCapableProvider {
     constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
         this(transport, apiKey, endpoint, null)
@@ -67,6 +69,8 @@ class OpenAiResponsesProvider internal constructor(
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    private val toolHttp = TextProviderHttp("OpenAI", transport, this.endpoint, apiKey, maxOutputTokens, AiProviderId.OPENAI)
+
     init {
         require(apiKey.isNotBlank()) { "OpenAI API key must not be blank" }
     }
@@ -74,7 +78,7 @@ class OpenAiResponsesProvider internal constructor(
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
 
     private fun toolAdapter(maxContextBytes: Int? = null) =
-        ResponsesToolCalling(TextProviderHttp("OpenAI", transport, endpoint, apiKey, maxOutputTokens), ResponsesToolDialect.OPENAI, maxContextBytes)
+        ResponsesToolCalling(toolHttp, ResponsesToolDialect.OPENAI, maxContextBytes)
 
     override suspend fun generate(request: AiRequest): AiResponse {
         if (request.hasToolConversation()) return toolAdapter().generate(request)
@@ -226,13 +230,19 @@ class OpenAiResponsesProvider internal constructor(
     private fun AiRequest.toResponsesRequest(structured: JsonStructuredOutput?): ResponsesRequest {
         require(tools.isEmpty()) { "This OpenAI Responses adapter does not support tool declarations" }
         require(input.isNotEmpty()) { "OpenAI Responses input must contain a message" }
-        return ResponsesRequest(model.id, input.map { item ->
-            require(item is AiMessage) { "OpenAI Responses input must contain only messages" }
-            require(item.content.isNotEmpty()) { "OpenAI Responses messages must contain at least one content part" }
-            ResponsesInputMessage(item.role.name.lowercase(), responsesContent(item.content))
-        }, text = structured?.let {
-            ResponsesText(ResponsesJsonFormat("json_schema", requireNotNull(responseFormat).name, true, it.definition))
-        }, maxOutputTokens = maxOutputTokens)
+        return ResponsesRequest(
+            model = model.id,
+            input = input.map { item ->
+                require(item is AiMessage) { "OpenAI Responses input must contain only messages" }
+                require(item.content.isNotEmpty()) { "OpenAI Responses messages must contain at least one content part" }
+                ResponsesInputMessage(item.role.name.lowercase(), responsesContent(item.content))
+            },
+            text = structured?.let {
+                ResponsesText(ResponsesJsonFormat("json_schema", requireNotNull(responseFormat).name, true, it.definition))
+            },
+            maxOutputTokens = toolHttp.maxOutputTokens,
+            reasoning = toolHttp.reasoningEffort(this)?.let(::ResponsesReasoning),
+        )
     }
 }
 

@@ -10,7 +10,7 @@ the behavior of its provider and MCP adapters.
 | --- | --- |
 | `AiClient(httpClient, config)` | Public entry point for text generation and Local MCP. The application owns and closes the supplied Ktor `HttpClient`. |
 | `AiClientConfig` | Holds the default provider, provider settings keyed by `AiProviderId`, and MCP connection settings keyed by application-defined server IDs. |
-| `AiProviderConfig` | Holds the API key, optional default model, and optional full endpoint URL. |
+| `AiProviderConfig` | Holds the API key, optional default model, endpoint, output token budget, and default reasoning effort. |
 | `McpServerConfig` | Holds the endpoint and connection headers for one MCP server. |
 | `AiProviderId` | Identifies OpenAI, DeepSeek, xAI, Z.ai, Kimi, Perplexity, or BFL. Its `apiKeySetting` property gives the key setting name used in diagnostics. |
 | `AiCatalog` | Exposes the bundled catalog as `modelsByProvider`, a `Map<AiProviderId, List<AiCatalogModel>>`. Each entry has a `modelId`, a `provider`, and a `key`. |
@@ -95,6 +95,15 @@ Each collection starts a new request. If MCP tools are selected for that
 request, collecting again can cause a tool to run again. Cancel the collecting
 coroutine when the caller no longer needs the result.
 
+### Reasoning effort
+
+Set `AiProviderConfig.reasoningEffort` to a `ReasoningEffort` level for OpenAI,
+DeepSeek, xAI, Z.ai, or Kimi. A non-null `AiRequest.reasoningEffort` takes
+precedence. The resolved setting applies to ordinary generation, streaming,
+and each model request in a Local MCP conversation. If both fields are null,
+the provider uses its default. aiClient rejects levels it cannot validate
+for the selected model before sending the request.
+
 ### Conversation input
 
 `AiRequest.input` is an ordered list of conversation items. Provider adapters
@@ -141,6 +150,13 @@ The current adapters expect an empty `AiRequest.tools` list. Use the
 
 A collection can emit text before a subsequent error. Wait for `Completed`
 before treating a streamed structured result as valid.
+
+For Z.ai, a stream that reaches `finish_reason = "length"` raises
+`ZaiStreamLengthException` after reading the remaining usage and `[DONE]`
+when available. The exception reports the model, requested token limit and
+reasoning effort, and the one-based model request number for automatic MCP.
+Read `partialText` and `partialToolCalls` for the received output. These fields
+can contain incomplete JSON and are kept out of the exception message.
 
 ### Provider exchange capture
 

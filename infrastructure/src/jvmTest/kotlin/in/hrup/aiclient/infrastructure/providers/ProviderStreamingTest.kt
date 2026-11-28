@@ -7,6 +7,7 @@ import `in`.hrup.aiclient.infrastructure.providers.perplexity.PerplexityAgentPro
 import `in`.hrup.aiclient.infrastructure.providers.text.ProviderResponseException
 import `in`.hrup.aiclient.infrastructure.providers.xai.XaiResponsesProvider
 import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiChatProvider
+import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiStreamLengthException
 import `in`.hrup.aiclient.model.conversation.AiContentPart
 import `in`.hrup.aiclient.model.conversation.AiMessage
 import `in`.hrup.aiclient.model.conversation.AiRole
@@ -16,6 +17,7 @@ import `in`.hrup.aiclient.model.generation.AiResponse
 import `in`.hrup.aiclient.model.generation.AiSearchSource
 import `in`.hrup.aiclient.model.generation.AiStreamEvent
 import `in`.hrup.aiclient.model.generation.AiUsage
+import `in`.hrup.aiclient.model.generation.ReasoningEffort
 import `in`.hrup.aiclient.provider.StreamingAiProvider
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
@@ -80,6 +82,54 @@ class ProviderStreamingTest {
                 )
                 assertTrue(channel.isClosedForWrite, case.model)
             }
+        }
+    }
+
+    @Test
+    fun zaiLengthDrainsUsageAndKeepsTheLastDeltaWithoutCompleting() = runBlocking {
+        val frames = sse(
+            """{"choices":[{"index":0,"delta":{"content":"{\"value\":"}}]}""",
+            """{"choices":[{"index":0,"delta":{"content":"42"},"finish_reason":"length"}]}""",
+            """{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":12,"total_tokens":21}}""",
+            "[DONE]",
+        )
+        HttpClient(MockEngine { respond(frames, headers = headers) }).use { client ->
+            val provider = ZaiChatProvider(HttpTransport(client), "test-key", endpoint = null, maxOutputTokens = 12)
+            val request = request("glm-5.3").copy(reasoningEffort = ReasoningEffort.LOW)
+            val events = mutableListOf<AiStreamEvent>()
+            val error = assertFailsWith<ZaiStreamLengthException> { provider.stream(request).toList(events) }
+
+            assertEquals("length", error.code)
+            assertEquals("glm-5.3", error.model)
+            assertEquals(12, error.maxOutputTokens)
+            assertEquals(ReasoningEffort.LOW, error.reasoningEffort)
+            assertEquals(AiUsage(9, 12, 21), error.usage)
+            assertEquals(null, error.mcpRound)
+            assertTrue(error.doneReceived)
+            assertEquals("""{"value":42""", error.partialText)
+            assertEquals(emptyList(), error.partialToolCalls)
+            assertEquals(
+                listOf<AiStreamEvent>(AiStreamEvent.TextDelta(0, 0, """{"value":"""), AiStreamEvent.TextDelta(0, 0, "42")),
+                events,
+            )
+            assertTrue("max_tokens=12" in error.message.orEmpty())
+            assertTrue("reasoning_effort=low" in error.message.orEmpty())
+        }
+    }
+
+    @Test
+    fun zaiLengthReportsWhenTheStreamClosesWithoutDone() = runBlocking {
+        val frames = sse("""{"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":"length"}]}""")
+        HttpClient(MockEngine { respond(frames, headers = headers) }).use { client ->
+            val provider = ZaiChatProvider(HttpTransport(client), "test-key")
+            val error = assertFailsWith<ZaiStreamLengthException> {
+                provider.stream(request("glm-5.3")).toList()
+            }
+            assertEquals(false, error.doneReceived)
+            assertEquals("partial", error.partialText)
+            assertEquals(null, error.usage)
+            assertEquals(null, error.maxOutputTokens)
+            assertEquals(null, error.reasoningEffort)
         }
     }
 

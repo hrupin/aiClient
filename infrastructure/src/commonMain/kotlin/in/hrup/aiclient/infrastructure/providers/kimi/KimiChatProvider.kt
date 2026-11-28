@@ -1,5 +1,6 @@
 package `in`.hrup.aiclient.infrastructure.providers.kimi
 
+import `in`.hrup.aiclient.AiProviderId
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.http.inlineRemoteImages
 import `in`.hrup.aiclient.infrastructure.providers.text.ChatCompletionsText
@@ -34,7 +35,7 @@ class KimiChatProvider internal constructor(
     }
 
     private val chat = ChatCompletionsText(
-        TextProviderHttp("Kimi", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens),
+        TextProviderHttp("Kimi", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens, AiProviderId.KIMI),
         nativeSchemaModels = setOf("kimi-k3"),
         allowsRemoteImageUrls = false,
         includeToolResultName = true,

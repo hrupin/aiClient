@@ -7,6 +7,8 @@ import `in`.hrup.aiclient.infrastructure.providers.openai.OpenAiResponsesProvide
 import `in`.hrup.aiclient.infrastructure.providers.perplexity.PerplexityAgentProvider
 import `in`.hrup.aiclient.infrastructure.providers.xai.XaiResponsesProvider
 import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiChatProvider
+import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiPartialToolCall
+import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiStreamLengthException
 import `in`.hrup.aiclient.infrastructure.structured.parseJsonResponseFormat
 import `in`.hrup.aiclient.model.conversation.AiContentPart
 import `in`.hrup.aiclient.model.conversation.AiMessage
@@ -15,6 +17,7 @@ import `in`.hrup.aiclient.model.generation.AiModel
 import `in`.hrup.aiclient.model.generation.AiRequest
 import `in`.hrup.aiclient.model.generation.AiStreamEvent
 import `in`.hrup.aiclient.model.generation.AiUsage
+import `in`.hrup.aiclient.model.generation.ReasoningEffort
 import `in`.hrup.aiclient.model.tool.AiTool
 import `in`.hrup.aiclient.model.value.AiValue
 import `in`.hrup.aiclient.provider.StreamingAiProvider
@@ -34,6 +37,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -52,6 +56,46 @@ class McpNativeAdaptersTest {
     private val options = McpToolOptions(strategy = McpToolStrategy.NATIVE_TOOL_CALLING)
 
     @Test
+    fun zaiLengthReportsTheFailingMcpRoundWithoutExecutingThePartialCall() = runBlocking {
+        var requests = 0
+        var toolCalls = 0
+        val route = McpToolRoute(this, AiTool("lookup", "Look up an ID", schema), { }) { _, _ ->
+            toolCalls++
+            result
+        }
+        HttpClient(MockEngine {
+            val body = when (++requests) {
+                1 -> sse(
+                    """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"first","type":"function","function":{"name":"lookup","arguments":"{\"id\":42}"}}]},"finish_reason":"tool_calls"}]}""",
+                    "[DONE]",
+                )
+                2 -> sse(
+                    """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"second","type":"function","function":{"name":"lookup","arguments":"{\"id\":"}}]}}]}""",
+                    """{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"4"}}]},"finish_reason":"length"}]}""",
+                    """{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":12,"total_tokens":22}}""",
+                    "[DONE]",
+                )
+                else -> error("Unexpected model request")
+            }
+            respond(body, headers = eventStream)
+        }).use { client ->
+            val provider = ZaiChatProvider(HttpTransport(client), "key", endpoint = null, maxOutputTokens = 12)
+            val request = request("glm-5.3").copy(reasoningEffort = ReasoningEffort.LOW)
+            val events = mutableListOf<AiStreamEvent>()
+            val error = assertFailsWith<ZaiStreamLengthException> {
+                provider.streamMcpConversation(request, options) { listOf(route) }.toList(events)
+            }
+            assertEquals(2, error.mcpRound)
+            assertEquals(AiUsage(10, 12, 22), error.usage)
+            assertEquals(listOf(ZaiPartialToolCall(0, "second", "lookup", """{"id":4""")), error.partialToolCalls)
+            assertTrue(error.doneReceived)
+            assertTrue(events.isEmpty())
+            assertEquals(1, toolCalls)
+            assertEquals(2, requests)
+        }
+    }
+
+    @Test
     fun responsesAdaptersReplayRawHistoryAndCorrelateFunctionOutputs() = runBlocking {
         val adapters = mapOf<String, (HttpTransport) -> StreamingAiProvider>(
             "gpt-6-luna" to { OpenAiResponsesProvider(it, "key", endpoint = null, maxOutputTokens = 4096) },
@@ -64,6 +108,8 @@ class McpNativeAdaptersTest {
             HttpClient(MockEngine { request ->
                 val payload = request.payload()
                 assertEquals("4096", payload.field("max_output_tokens"))
+                if (model.startsWith("anthropic/")) assertNull(payload["reasoning"])
+                else assertEquals("low", payload.getValue("reasoning").jsonObject.field("effort"))
                 assertEquals("lookup", payload.items("tools").single().field("name"))
                 assertEquals("function", payload.items("tools").single().field("type"))
                 val perplexity = model.startsWith("anthropic/")
@@ -90,7 +136,10 @@ class McpNativeAdaptersTest {
                     else -> error("Unexpected request")
                 }
             }).use { client ->
-                val response = adapter(HttpTransport(client)).runMcpConversation(request(model), listOf(route), options)
+                val effort = ReasoningEffort.LOW.takeUnless { model.startsWith("anthropic/") }
+                val response = adapter(HttpTransport(client)).runMcpConversation(
+                    request(model).copy(reasoningEffort = effort), listOf(route), options,
+                )
                 assertEquals("Final answer", response.content)
                 assertEquals(AiUsage(14, 6, 20), response.usage)
                 assertEquals(2, step)
@@ -105,6 +154,7 @@ class McpNativeAdaptersTest {
         HttpClient(MockEngine { request ->
             val payload = request.payload()
             assertEquals("4096", payload.field("max_output_tokens"))
+            assertEquals("low", payload.getValue("reasoning").jsonObject.field("effort"))
             val body = when (step++) {
                 0 -> sse(
                     """{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Looking up"}""",
@@ -128,7 +178,7 @@ class McpNativeAdaptersTest {
             respond(body, headers = eventStream)
         }).use { client ->
             val provider = OpenAiResponsesProvider(HttpTransport(client), "key", endpoint = null, maxOutputTokens = 4096)
-            val events = provider.streamMcpConversation(request("gpt-6-luna"), options) { listOf(route) }.toList()
+            val events = provider.streamMcpConversation(request("gpt-6-luna").copy(reasoningEffort = ReasoningEffort.LOW), options) { listOf(route) }.toList()
             assertEquals(listOf("Final ", "answer"), events.filterIsInstance<AiStreamEvent.TextDelta>().map { it.text })
             assertEquals(1, events.filterIsInstance<AiStreamEvent.Completed>().size)
             assertEquals(AiUsage(14, 6, 20), (events.last() as AiStreamEvent.Completed).response.usage)
@@ -146,6 +196,7 @@ class McpNativeAdaptersTest {
             HttpClient(MockEngine { request ->
                 val payload = request.payload()
                 assertEquals("4096", payload.field("max_tokens"))
+                assertEquals("low", payload.field("reasoning_effort"))
                 val definition = payload.items("tools").single()
                 assertEquals("lookup", definition.getValue("function").jsonObject.field("name"))
                 assertEquals(model.startsWith("glm"), payload["tool_stream"]?.jsonPrimitive?.content == "true")
@@ -178,7 +229,7 @@ class McpNativeAdaptersTest {
                 }
                 respond(body, headers = eventStream)
             }).use { client ->
-                val events = adapter(HttpTransport(client)).streamMcpConversation(request(model), options) { listOf(route) }.toList()
+                val events = adapter(HttpTransport(client)).streamMcpConversation(request(model).copy(reasoningEffort = ReasoningEffort.LOW), options) { listOf(route) }.toList()
                 assertEquals(listOf("Final answer"), events.filterIsInstance<AiStreamEvent.TextDelta>().map { it.text })
                 assertFalse("draft" in events.toString())
                 assertEquals(AiUsage(10, 5, 15), events.filterIsInstance<AiStreamEvent.Completed>().single().response.usage)

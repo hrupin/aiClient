@@ -132,6 +132,7 @@ internal class ChatToolDeltas(private val maxContextBytes: Int?) {
     fun calls(): List<ChatFunctionCall> = calls.keys.sorted().map { index ->
         val call = calls.getValue(index)
         ChatFunctionCall(
+            index = index,
             id = call.id.toString().takeIf { it.isNotBlank() },
             type = "function",
             function = ChatFunction(call.name.toString(), call.arguments.toString()),

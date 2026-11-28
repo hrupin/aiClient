@@ -1,5 +1,6 @@
 package `in`.hrup.aiclient.infrastructure.providers.zai
 
+import `in`.hrup.aiclient.AiProviderId
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.providers.text.ChatCompletionsText
 import `in`.hrup.aiclient.infrastructure.providers.text.TextProviderHttp
@@ -31,7 +32,9 @@ class ZaiChatProvider internal constructor(
     }
 
     private val chat = ChatCompletionsText(
-        TextProviderHttp("Z.ai", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens), supportsToolStreamParameter = true,
+        TextProviderHttp("Z.ai", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens, AiProviderId.ZAI),
+        supportsToolStreamParameter = true,
+        diagnoseZaiLength = true,
     )
 
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider {

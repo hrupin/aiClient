@@ -1,6 +1,8 @@
 package `in`.hrup.aiclient.infrastructure.providers.deepseek
 
+import `in`.hrup.aiclient.AiProviderId
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
+import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolCalling
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolDialect
 import `in`.hrup.aiclient.infrastructure.providers.text.hasToolConversation
@@ -57,7 +59,7 @@ class DeepSeekResponsesProvider internal constructor(
         return AiToolCapabilities(structuredOutput = supported, nativeToolCalling = supported, streamingToolCalling = supported)
     }
 
-    private val streamingHttp = TextProviderHttp("DeepSeek", transport, this.endpoint, apiKey, maxOutputTokens)
+    private val streamingHttp = TextProviderHttp("DeepSeek", transport, this.endpoint, apiKey, maxOutputTokens, AiProviderId.DEEPSEEK)
     private val json get() = streamingHttp.json
     private val metadataTypes = setOf("reasoning")
 
@@ -161,6 +163,7 @@ class DeepSeekResponsesProvider internal constructor(
 
         return DeepSeekRequest(
             maxOutputTokens = streamingHttp.maxOutputTokens,
+            reasoning = streamingHttp.reasoningEffort(this)?.let(::ResponsesReasoning),
             model = model,
             input = input.map { item ->
                 require(item is AiMessage) { "DeepSeek input must contain only messages" }

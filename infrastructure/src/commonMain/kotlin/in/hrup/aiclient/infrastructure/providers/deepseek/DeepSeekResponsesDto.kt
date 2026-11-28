@@ -1,5 +1,6 @@
 package `in`.hrup.aiclient.infrastructure.providers.deepseek
 
+import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -12,6 +13,7 @@ internal data class DeepSeekRequest(
     val text: DeepSeekText? = null,
     val stream: Boolean = false,
     @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
+    val reasoning: ResponsesReasoning? = null,
 )
 
 @Serializable

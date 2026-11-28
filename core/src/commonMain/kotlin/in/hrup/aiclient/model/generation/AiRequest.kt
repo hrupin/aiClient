@@ -8,4 +8,6 @@ data class AiRequest(
     val input: List<AiConversationItem>,
     val tools: List<AiTool> = emptyList(),
     val responseFormat: JsonResponseFormat? = null,
+    /** Overrides the configured provider default when specified. */
+    val reasoningEffort: ReasoningEffort? = null,
 )

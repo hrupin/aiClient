@@ -1,5 +1,6 @@
 package `in`.hrup.aiclient.infrastructure.providers.text
 
+import `in`.hrup.aiclient.AiProviderId
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.http.sse.SseEvent
 import `in`.hrup.aiclient.infrastructure.http.sse.SseResponseException
@@ -30,7 +31,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-class ProviderResponseException(
+open class ProviderResponseException(
     val provider: String,
     val httpStatus: Int,
     val requestId: String?,
@@ -45,8 +46,11 @@ internal class TextProviderHttp(
     private val endpoint: String,
     private val apiKey: String?,
     val maxOutputTokens: Int? = null,
+    private val reasoningProvider: AiProviderId? = null,
 ) {
     val json = Json { ignoreUnknownKeys = true }
+
+    fun reasoningEffort(request: AiRequest): String? = request.validatedReasoningEffort(reasoningProvider)
 
     init {
         require(apiKey == null || apiKey.isNotBlank()) { "$provider API key must not be blank" }

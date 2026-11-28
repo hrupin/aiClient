@@ -1,6 +1,7 @@
 package `in`.hrup.aiclient
 
 import `in`.hrup.aiclient.infrastructure.mcp.McpToolOptions
+import `in`.hrup.aiclient.model.generation.ReasoningEffort
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -23,6 +24,10 @@ class AiProviderConfig(
     var maxOutputTokens: Int? = null
         private set
 
+    /** Default reasoning effort for text requests to this provider. */
+    var reasoningEffort: ReasoningEffort? = null
+        private set
+
     constructor(
         apiKey: String? = null,
         defaultModel: String? = null,
@@ -31,6 +36,16 @@ class AiProviderConfig(
     ) : this(apiKey, defaultModel, endpoint) {
         require(maxOutputTokens == null || maxOutputTokens > 0) { "maxOutputTokens must be positive" }
         this.maxOutputTokens = maxOutputTokens
+    }
+
+    constructor(
+        apiKey: String? = null,
+        defaultModel: String? = null,
+        endpoint: String? = null,
+        maxOutputTokens: Int? = null,
+        reasoningEffort: ReasoningEffort?,
+    ) : this(apiKey, defaultModel, endpoint, maxOutputTokens) {
+        this.reasoningEffort = reasoningEffort
     }
 }
 

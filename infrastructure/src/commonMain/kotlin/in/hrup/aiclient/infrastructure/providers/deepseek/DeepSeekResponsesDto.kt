@@ -11,6 +11,7 @@ internal data class DeepSeekRequest(
     val input: List<DeepSeekMessage>,
     val text: DeepSeekText? = null,
     val stream: Boolean = false,
+    @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
 )
 
 @Serializable

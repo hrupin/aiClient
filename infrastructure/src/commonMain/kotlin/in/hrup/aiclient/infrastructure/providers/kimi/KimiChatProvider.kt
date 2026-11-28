@@ -19,18 +19,22 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
-class KimiChatProvider(
+class KimiChatProvider internal constructor(
     transport: HttpTransport,
     apiKey: String,
-    endpoint: String = "https://api.moonshot.ai/v1/chat/completions",
+    endpoint: String?,
+    maxOutputTokens: Int?,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
+        this(transport, apiKey, endpoint, null)
+
     override fun toolCapabilities(model: AiModel): AiToolCapabilities {
         val native = model.id == "kimi-k3" || model.id == "kimi-k3.1-pro" || model.id == "kimi-k3.1-pro-highspeed"
         return AiToolCapabilities(structuredOutput = true, nativeToolCalling = native, streamingToolCalling = native)
     }
 
     private val chat = ChatCompletionsText(
-        TextProviderHttp("Kimi", transport, endpoint, apiKey),
+        TextProviderHttp("Kimi", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens),
         nativeSchemaModels = setOf("kimi-k3"),
         allowsRemoteImageUrls = false,
         includeToolResultName = true,
@@ -75,3 +79,5 @@ class KimiChatProvider(
         return inner?.toString() ?: text
     }
 }
+
+private const val DEFAULT_ENDPOINT = "https://api.moonshot.ai/v1/chat/completions"

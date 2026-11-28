@@ -43,6 +43,58 @@ class AiClientTest {
     }
 
     @Test
+    fun passesConfiguredOutputBudgetToEveryTextProviderInBothModes() = runBlocking {
+        val message = """{"type":"message","content":[{"type":"output_text","text":"Done"}]}"""
+        val responses = """{"status":"completed","output":[$message]}"""
+        val chat = """{"choices":[{"finish_reason":"stop","message":{"content":"Done"}}]}"""
+        for (provider in AiProviderId.entries.filter { it != AiProviderId.BFL }) {
+            val usesChat = provider == AiProviderId.ZAI || provider == AiProviderId.KIMI
+            val tokenField = if (usesChat) "max_tokens" else "max_output_tokens"
+            for (budget in listOf(null, 4096)) {
+                var calls = 0
+                HttpClient(MockEngine { request ->
+                    val body = assertIs<OutgoingContent.ByteArrayContent>(request.body).bytes().decodeToString()
+                    val payload = Json.parseToJsonElement(body).jsonObject
+                    assertEquals(budget?.let(::JsonPrimitive), payload[tokenField], provider.name)
+                    assertFalse((if (usesChat) "max_output_tokens" else "max_tokens") in payload)
+                    when (calls++) {
+                        0 -> {
+                            assertFalse("stream" in payload)
+                            respond(if (usesChat) chat else responses)
+                        }
+                        1 -> {
+                            assertEquals(JsonPrimitive(true), payload["stream"])
+                            val streamBody = if (usesChat) {
+                                "data: " + """{"choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}""" +
+                                    "\n\ndata: [DONE]\n\n"
+                            } else {
+                                "data: " + """{"type":"response.completed","response":$responses}""" + "\n\n"
+                            }
+                            respond(streamBody, headers = headersOf(HttpHeaders.ContentType, "text/event-stream"))
+                        }
+                        else -> error("Unexpected provider request")
+                    }
+                }).use { http ->
+                    val client = AiClient(http, AiClientConfig(
+                        defaultProvider = provider,
+                        providers = mapOf(provider to AiProviderConfig(apiKey = "test", maxOutputTokens = budget)),
+                    ))
+                    assertEquals("Done", client.generate("Hello").content)
+                    val final = assertIs<AiStreamEvent.Completed>(client.stream("Hello").toList().last())
+                    assertEquals("Done", final.response.content)
+                    assertEquals(2, calls)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun rejectsNonpositiveOutputBudgets() {
+        assertFailsWith<IllegalArgumentException> { AiProviderConfig(maxOutputTokens = 0) }
+        assertFailsWith<IllegalArgumentException> { AiProviderConfig(maxOutputTokens = -1) }
+    }
+
+    @Test
     fun generatesWithMultipleMcpResults() = verifiesMultipleMcpResults(streaming = false)
 
     @Test
@@ -93,6 +145,7 @@ data: [DONE]
                 assertEquals("ai.example", request.url.host)
                 assertEquals("Bearer provider-key", request.headers[HttpHeaders.Authorization])
                 assertEquals("override-model", payload.getValue("model").jsonPrimitive.content)
+                assertEquals(JsonPrimitive(6144), payload["max_tokens"])
                 if (++providerCalls == 1) {
                     assertTrue("lookup" in payload.toString())
                     assertTrue("summarize" in payload.toString())
@@ -123,7 +176,7 @@ data: [DONE]
         }).use { http ->
             val client = AiClient(http, AiClientConfig(
                 defaultProvider = AiProviderId.KIMI,
-                providers = mapOf(AiProviderId.KIMI to AiProviderConfig("provider-key", "default-model", "https://ai.example")),
+                providers = mapOf(AiProviderId.KIMI to AiProviderConfig("provider-key", "default-model", "https://ai.example", maxOutputTokens = 6144)),
                 mcpServers = mapOf("lookup-server" to McpServerConfig(
                     "https://mcp.example", mapOf("Authorization" to "Bearer mcp-auth"),
                 )),

@@ -43,11 +43,17 @@ class OpenAiResponsesException(
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)
 
-class OpenAiResponsesProvider(
+class OpenAiResponsesProvider internal constructor(
     private val transport: HttpTransport,
     private val apiKey: String,
-    private val endpoint: String = "https://api.openai.com/v1/responses",
+    endpoint: String?,
+    private val maxOutputTokens: Int?,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
+        this(transport, apiKey, endpoint, null)
+
+    private val endpoint = endpoint ?: DEFAULT_ENDPOINT
+
     override fun toolCapabilities(model: AiModel): AiToolCapabilities {
         val native = model.id.startsWith("gpt-6") || model.id.startsWith("gpt-5") ||
             model.id.startsWith("gpt-4.1") || model.id.startsWith("gpt-4o")
@@ -68,7 +74,7 @@ class OpenAiResponsesProvider(
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
 
     private fun toolAdapter(maxContextBytes: Int? = null) =
-        ResponsesToolCalling(TextProviderHttp("OpenAI", transport, endpoint, apiKey), ResponsesToolDialect.OPENAI, maxContextBytes)
+        ResponsesToolCalling(TextProviderHttp("OpenAI", transport, endpoint, apiKey, maxOutputTokens), ResponsesToolDialect.OPENAI, maxContextBytes)
 
     override suspend fun generate(request: AiRequest): AiResponse {
         if (request.hasToolConversation()) return toolAdapter().generate(request)
@@ -226,6 +232,8 @@ class OpenAiResponsesProvider(
             ResponsesInputMessage(item.role.name.lowercase(), responsesContent(item.content))
         }, text = structured?.let {
             ResponsesText(ResponsesJsonFormat("json_schema", requireNotNull(responseFormat).name, true, it.definition))
-        })
+        }, maxOutputTokens = maxOutputTokens)
     }
 }
+
+private const val DEFAULT_ENDPOINT = "https://api.openai.com/v1/responses"

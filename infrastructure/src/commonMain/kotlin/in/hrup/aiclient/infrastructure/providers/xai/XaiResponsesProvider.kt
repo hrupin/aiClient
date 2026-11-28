@@ -21,21 +21,26 @@ import `in`.hrup.aiclient.provider.StreamingAiProvider
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
-class XaiResponsesProvider(
+class XaiResponsesProvider internal constructor(
     transport: HttpTransport,
     apiKey: String,
-    endpoint: String = "https://api.x.ai/v1/responses",
+    endpoint: String?,
+    maxOutputTokens: Int?,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
+        this(transport, apiKey, endpoint, null)
+
     override fun toolCapabilities(model: AiModel): AiToolCapabilities {
         val native = model.id == "grok-4.7" || model.id == "grok-4.6"
         return AiToolCapabilities(structuredOutput = true, nativeToolCalling = native, streamingToolCalling = native)
     }
 
-    private val http = TextProviderHttp("xAI", transport, endpoint, apiKey)
+    private val http = TextProviderHttp("xAI", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens)
     private val metadataTypes = setOf("reasoning")
 
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
@@ -62,6 +67,7 @@ class XaiResponsesProvider(
     private fun AiRequest.toPayload(structured: JsonStructuredOutput?): XaiRequest {
         val input = textMessages(http.provider, ::responsesContent)
         return XaiRequest(
+            maxOutputTokens = http.maxOutputTokens,
             model = model.id,
             input = input,
             store = if (input.any { it.content is JsonArray }) false else null,
@@ -76,6 +82,7 @@ private data class XaiRequest(
     val input: List<TextMessage>,
     val text: XaiText? = null,
     val stream: Boolean = false,
+    @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
     val store: Boolean? = null,
 )
 
@@ -84,3 +91,5 @@ private data class XaiText(val format: XaiFormat)
 
 @Serializable
 private data class XaiFormat(val type: String, val name: String, val schema: JsonObject, val strict: Boolean)
+
+private const val DEFAULT_ENDPOINT = "https://api.x.ai/v1/responses"

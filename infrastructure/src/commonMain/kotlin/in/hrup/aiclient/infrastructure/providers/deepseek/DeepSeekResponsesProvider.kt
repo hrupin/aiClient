@@ -41,17 +41,23 @@ class DeepSeekResponsesException(
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)
 
-class DeepSeekResponsesProvider(
+class DeepSeekResponsesProvider internal constructor(
     private val transport: HttpTransport,
     private val apiKey: String,
-    private val endpoint: String = "https://api.deepseek.com/responses",
+    endpoint: String?,
+    maxOutputTokens: Int?,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
+        this(transport, apiKey, endpoint, null)
+
+    private val endpoint = endpoint ?: DEFAULT_ENDPOINT
+
     override fun toolCapabilities(model: AiModel): AiToolCapabilities {
         val supported = model.id == "deepseek-flash" || model.id == "deepseek-v4-pro"
         return AiToolCapabilities(structuredOutput = supported, nativeToolCalling = supported, streamingToolCalling = supported)
     }
 
-    private val streamingHttp = TextProviderHttp("DeepSeek", transport, endpoint, apiKey)
+    private val streamingHttp = TextProviderHttp("DeepSeek", transport, this.endpoint, apiKey, maxOutputTokens)
     private val json get() = streamingHttp.json
     private val metadataTypes = setOf("reasoning")
 
@@ -154,6 +160,7 @@ class DeepSeekResponsesProvider(
         require(input.isNotEmpty()) { "DeepSeek input must contain a message" }
 
         return DeepSeekRequest(
+            maxOutputTokens = streamingHttp.maxOutputTokens,
             model = model,
             input = input.map { item ->
                 require(item is AiMessage) { "DeepSeek input must contain only messages" }
@@ -173,3 +180,5 @@ class DeepSeekResponsesProvider(
         )
     }
 }
+
+private const val DEFAULT_ENDPOINT = "https://api.deepseek.com/responses"

@@ -18,7 +18,21 @@ class AiProviderConfig(
     val apiKey: String? = null,
     val defaultModel: String? = null,
     val endpoint: String? = null,
-)
+) {
+    /** Output token budget per text generation request, including each MCP round. */
+    var maxOutputTokens: Int? = null
+        private set
+
+    constructor(
+        apiKey: String? = null,
+        defaultModel: String? = null,
+        endpoint: String? = null,
+        maxOutputTokens: Int?,
+    ) : this(apiKey, defaultModel, endpoint) {
+        require(maxOutputTokens == null || maxOutputTokens > 0) { "maxOutputTokens must be positive" }
+        this.maxOutputTokens = maxOutputTokens
+    }
+}
 
 /** Connection settings for a named MCP server. */
 class McpServerConfig(

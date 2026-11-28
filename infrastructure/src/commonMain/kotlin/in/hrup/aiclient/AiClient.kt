@@ -134,19 +134,14 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
         require(provider != AiProviderId.BFL) { "BFL image generation is available through generateImage()" }
         val key = apiKey(provider, settings)
         val endpoint = settings?.endpoint
+        val maxOutputTokens = settings?.maxOutputTokens
         return when (provider) {
-            AiProviderId.OPENAI -> endpoint?.let { OpenAiResponsesProvider(transport, key, it) }
-                ?: OpenAiResponsesProvider(transport, key)
-            AiProviderId.DEEPSEEK -> endpoint?.let { DeepSeekResponsesProvider(transport, key, it) }
-                ?: DeepSeekResponsesProvider(transport, key)
-            AiProviderId.XAI -> endpoint?.let { XaiResponsesProvider(transport, key, it) }
-                ?: XaiResponsesProvider(transport, key)
-            AiProviderId.ZAI -> endpoint?.let { ZaiChatProvider(transport, key, it) }
-                ?: ZaiChatProvider(transport, key)
-            AiProviderId.KIMI -> endpoint?.let { KimiChatProvider(transport, key, it) }
-                ?: KimiChatProvider(transport, key)
-            AiProviderId.PERPLEXITY -> endpoint?.let { PerplexityAgentProvider(transport, key, it) }
-                ?: PerplexityAgentProvider(transport, key)
+            AiProviderId.OPENAI -> OpenAiResponsesProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.DEEPSEEK -> DeepSeekResponsesProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.XAI -> XaiResponsesProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.ZAI -> ZaiChatProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.KIMI -> KimiChatProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.PERPLEXITY -> PerplexityAgentProvider(transport, key, endpoint, maxOutputTokens)
             AiProviderId.BFL -> error("BFL is an image provider")
         }
     }

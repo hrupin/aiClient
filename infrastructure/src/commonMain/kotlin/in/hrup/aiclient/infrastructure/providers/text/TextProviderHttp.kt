@@ -44,6 +44,7 @@ internal class TextProviderHttp(
     private val transport: HttpTransport,
     private val endpoint: String,
     private val apiKey: String?,
+    val maxOutputTokens: Int? = null,
 ) {
     val json = Json { ignoreUnknownKeys = true }
 

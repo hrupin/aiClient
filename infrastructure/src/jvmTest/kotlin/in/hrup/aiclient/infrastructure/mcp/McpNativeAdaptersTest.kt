@@ -54,15 +54,16 @@ class McpNativeAdaptersTest {
     @Test
     fun responsesAdaptersReplayRawHistoryAndCorrelateFunctionOutputs() = runBlocking {
         val adapters = mapOf<String, (HttpTransport) -> StreamingAiProvider>(
-            "gpt-6-luna" to { OpenAiResponsesProvider(it, "key") },
-            "deepseek-flash" to { DeepSeekResponsesProvider(it, "key") },
-            "grok-4.6" to { XaiResponsesProvider(it, "key") },
-            "anthropic/claude-sonnet-5-5" to { PerplexityAgentProvider(it, "key") },
+            "gpt-6-luna" to { OpenAiResponsesProvider(it, "key", endpoint = null, maxOutputTokens = 4096) },
+            "deepseek-flash" to { DeepSeekResponsesProvider(it, "key", endpoint = null, maxOutputTokens = 4096) },
+            "grok-4.6" to { XaiResponsesProvider(it, "key", endpoint = null, maxOutputTokens = 4096) },
+            "anthropic/claude-sonnet-5-5" to { PerplexityAgentProvider(it, "key", endpoint = null, maxOutputTokens = 4096) },
         )
         for ((model, adapter) in adapters) {
             var step = 0
             HttpClient(MockEngine { request ->
                 val payload = request.payload()
+                assertEquals("4096", payload.field("max_output_tokens"))
                 assertEquals("lookup", payload.items("tools").single().field("name"))
                 assertEquals("function", payload.items("tools").single().field("type"))
                 val perplexity = model.startsWith("anthropic/")
@@ -103,6 +104,7 @@ class McpNativeAdaptersTest {
         var step = 0
         HttpClient(MockEngine { request ->
             val payload = request.payload()
+            assertEquals("4096", payload.field("max_output_tokens"))
             val body = when (step++) {
                 0 -> sse(
                     """{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Looking up"}""",
@@ -125,7 +127,7 @@ class McpNativeAdaptersTest {
             }
             respond(body, headers = eventStream)
         }).use { client ->
-            val provider = OpenAiResponsesProvider(HttpTransport(client), "key")
+            val provider = OpenAiResponsesProvider(HttpTransport(client), "key", endpoint = null, maxOutputTokens = 4096)
             val events = provider.streamMcpConversation(request("gpt-6-luna"), options) { listOf(route) }.toList()
             assertEquals(listOf("Final ", "answer"), events.filterIsInstance<AiStreamEvent.TextDelta>().map { it.text })
             assertEquals(1, events.filterIsInstance<AiStreamEvent.Completed>().size)
@@ -136,13 +138,14 @@ class McpNativeAdaptersTest {
     @Test
     fun chatAdaptersAssembleNativeCallsAndReplayAssistantReasoning() = runBlocking {
         val adapters = mapOf<String, (HttpTransport) -> StreamingAiProvider>(
-            "glm-5.3" to { ZaiChatProvider(it, "key") },
-            "kimi-k3" to { KimiChatProvider(it, "key") },
+            "glm-5.3" to { ZaiChatProvider(it, "key", endpoint = null, maxOutputTokens = 4096) },
+            "kimi-k3" to { KimiChatProvider(it, "key", endpoint = null, maxOutputTokens = 4096) },
         )
         for ((model, adapter) in adapters) {
             var step = 0
             HttpClient(MockEngine { request ->
                 val payload = request.payload()
+                assertEquals("4096", payload.field("max_tokens"))
                 val definition = payload.items("tools").single()
                 assertEquals("lookup", definition.getValue("function").jsonObject.field("name"))
                 assertEquals(model.startsWith("glm"), payload["tool_stream"]?.jsonPrimitive?.content == "true")

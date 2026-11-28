@@ -151,6 +151,7 @@ internal class ChatCompletionsText(
         val request = ChatRequest(
             model.id,
             messages,
+            maxTokens = http.maxOutputTokens,
             tools = tools.map { it.toChatTool() }.takeIf { it.isNotEmpty() },
             toolChoice = "auto".takeIf { tools.isNotEmpty() },
             thinking = if (toolConversation && supportsToolStreamParameter) {
@@ -183,6 +184,7 @@ private data class ChatRequest(
     val messages: List<JsonObject>,
     @SerialName("response_format") val responseFormat: ChatResponseFormat? = null,
     val stream: Boolean = false,
+    @SerialName("max_tokens") val maxTokens: Int? = null,
     val tools: List<JsonObject>? = null,
     @SerialName("tool_choice") val toolChoice: String? = null,
     @SerialName("tool_stream") val toolStream: Boolean? = null,

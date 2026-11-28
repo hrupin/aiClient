@@ -27,17 +27,21 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-class PerplexityAgentProvider(
+class PerplexityAgentProvider internal constructor(
     transport: HttpTransport,
     apiKey: String,
-    endpoint: String = "https://api.perplexity.ai/v1/agent",
+    endpoint: String?,
+    maxOutputTokens: Int?,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
+        this(transport, apiKey, endpoint, null)
+
     override fun toolCapabilities(model: AiModel): AiToolCapabilities {
         val native = model.id == "anthropic/claude-sonnet-5-5"
         return AiToolCapabilities(structuredOutput = true, nativeToolCalling = native, streamingToolCalling = native)
     }
 
-    private val http = TextProviderHttp("Perplexity", transport, endpoint, apiKey)
+    private val http = TextProviderHttp("Perplexity", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens)
     private val metadataTypes = setOf("reasoning", "search_results")
 
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
@@ -64,6 +68,7 @@ class PerplexityAgentProvider(
     private fun AiRequest.toPayload(structured: JsonStructuredOutput?): PerplexityRequest {
         val input = textMessages(http.provider, ::responsesContent)
         return PerplexityRequest(
+            maxOutputTokens = http.maxOutputTokens,
             model = model.id,
             input = input,
             tools = builtInTools(model),
@@ -81,6 +86,7 @@ private data class PerplexityRequest(
     val tools: List<JsonObject> = emptyList(),
     @SerialName("response_format") val responseFormat: PerplexityFormat? = null,
     val stream: Boolean = false,
+    @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
 )
 
 @Serializable
@@ -96,3 +102,5 @@ private val webSearch = listOf(buildJsonObject { put("type", "web_search") })
 
 private fun builtInTools(model: AiModel): List<JsonObject> =
     if (model.id == "perplexity/sonar") webSearch else emptyList()
+
+private const val DEFAULT_ENDPOINT = "https://api.perplexity.ai/v1/agent"

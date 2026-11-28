@@ -12,11 +12,15 @@ import `in`.hrup.aiclient.provider.AiToolCapabilities
 import `in`.hrup.aiclient.provider.StreamingAiProvider
 import kotlinx.coroutines.flow.Flow
 
-class ZaiChatProvider(
+class ZaiChatProvider internal constructor(
     transport: HttpTransport,
     apiKey: String,
-    endpoint: String = "https://api.z.ai/api/paas/v4/chat/completions",
+    endpoint: String?,
+    maxOutputTokens: Int?,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
+        this(transport, apiKey, endpoint, null)
+
     override fun toolCapabilities(model: AiModel): AiToolCapabilities {
         val native = model.id in toolModels
         return AiToolCapabilities(
@@ -27,7 +31,7 @@ class ZaiChatProvider(
     }
 
     private val chat = ChatCompletionsText(
-        TextProviderHttp("Z.ai", transport, endpoint, apiKey), supportsToolStreamParameter = true,
+        TextProviderHttp("Z.ai", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens), supportsToolStreamParameter = true,
     )
 
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider {
@@ -47,3 +51,5 @@ class ZaiChatProvider(
         )
     }
 }
+
+private const val DEFAULT_ENDPOINT = "https://api.z.ai/api/paas/v4/chat/completions"

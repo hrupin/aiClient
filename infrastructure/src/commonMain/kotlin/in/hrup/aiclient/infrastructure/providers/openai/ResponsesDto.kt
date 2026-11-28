@@ -10,6 +10,7 @@ internal data class ResponsesRequest(
     val model: String,
     val input: List<ResponsesInputMessage>,
     val stream: Boolean = false,
+    @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
     val text: ResponsesText? = null,
 )
 

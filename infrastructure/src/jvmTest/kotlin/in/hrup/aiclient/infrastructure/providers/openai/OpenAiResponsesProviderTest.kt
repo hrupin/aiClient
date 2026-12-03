@@ -115,6 +115,41 @@ class OpenAiResponsesProviderTest {
     }
 
     @Test
+    fun streamingSseErrorPreservesNestedMessageAndCode() = runBlocking {
+        assertStreamingSseError(
+            """{"type":"error","message":"Generic error","code":"generic","error":{"message":"Invalid tool input","code":"invalid_tool_input"}}""",
+            "Invalid tool input",
+            "invalid_tool_input",
+        )
+    }
+
+    @Test
+    fun streamingSseErrorFallsBackToTopLevelFields() = runBlocking {
+        assertStreamingSseError(
+            """{"type":"error","message":"Invalid request","code":"invalid_request"}""",
+            "Invalid request",
+            "invalid_request",
+        )
+        assertStreamingSseError(
+            """{"type":"error","message":"Invalid request","error":{"code":"invalid_request"}}""",
+            "Invalid request",
+            "invalid_request",
+        )
+    }
+
+    private suspend fun assertStreamingSseError(frame: String, message: String, code: String) {
+        HttpClient(MockEngine {
+            respond(sse(frame), headers = headersOf(HttpHeaders.ContentType, "text/event-stream"))
+        }).use { client ->
+            val provider = OpenAiResponsesProvider(HttpTransport(client), "test-key")
+            val error = assertFailsWith<OpenAiResponsesException> { provider.stream(request).toList() }
+            assertEquals(200, error.httpStatus)
+            assertEquals(message, error.message)
+            assertEquals(code, error.code)
+        }
+    }
+
+    @Test
     fun sendsTextAndImagesInOrder() = runBlocking {
         HttpClient(MockEngine { call ->
             val body = assertIs<OutgoingContent.ByteArrayContent>(call.body).bytes().decodeToString()

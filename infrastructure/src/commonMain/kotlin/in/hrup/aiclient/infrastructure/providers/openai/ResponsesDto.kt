@@ -63,7 +63,7 @@ internal data class ResponsesUsage(
 internal data class ResponsesErrorEnvelope(val error: ResponsesError)
 
 @Serializable
-internal data class ResponsesError(val message: String, val code: String? = null)
+internal data class ResponsesError(val message: String? = null, val code: String? = null)
 
 @Serializable
 internal data class ResponsesIncompleteDetails(val reason: String? = null)
@@ -78,4 +78,5 @@ internal data class ResponsesStreamEvent(
     val response: ResponsesResponse? = null,
     val message: String? = null,
     val code: String? = null,
+    val error: ResponsesError? = null,
 )

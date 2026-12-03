@@ -151,7 +151,10 @@ class OpenAiResponsesProvider internal constructor(
                             throw response.toException(200, null)
                         }
                         "error" -> throw OpenAiResponsesException(
-                            event.message ?: "OpenAI streaming error", 200, null, event.code,
+                            event.error?.message ?: event.message ?: "OpenAI streaming error",
+                            200,
+                            null,
+                            event.error?.code ?: event.code,
                         )
                     }
                     !completed

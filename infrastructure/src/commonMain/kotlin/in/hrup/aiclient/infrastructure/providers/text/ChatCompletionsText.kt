@@ -4,8 +4,11 @@ import `in`.hrup.aiclient.infrastructure.mcp.McpRoundContext
 import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiPartialToolCall
 import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiStreamLengthException
 import `in`.hrup.aiclient.infrastructure.structured.JsonStructuredOutput
+import `in`.hrup.aiclient.model.conversation.AiConversationItem
 import `in`.hrup.aiclient.model.conversation.AiMessage
+import `in`.hrup.aiclient.model.conversation.AiReasoningItem
 import `in`.hrup.aiclient.model.conversation.AiRole
+import `in`.hrup.aiclient.model.conversation.AiToolCall
 import `in`.hrup.aiclient.model.generation.AiRequest
 import `in`.hrup.aiclient.model.generation.AiResponse
 import `in`.hrup.aiclient.model.generation.AiStreamEvent
@@ -16,6 +19,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -39,6 +43,15 @@ internal class ChatCompletionsText(
         diagnoseZaiLength,
     )
 
+    private fun List<AiConversationItem>.withReasoning(request: AiRequest, text: String?): List<AiConversationItem> {
+        if (!request.includeReasoning || text == null) return this
+        val payload = buildJsonObject {
+            put("reasoning_content", text)
+            put("call_ids", JsonArray(filterIsInstance<AiToolCall>().map { JsonPrimitive(it.id) }))
+        }
+        return this + ProviderReasoning(requireNotNull(http.reasoningProvider), request.model.id, payload)
+    }
+
     suspend fun generate(request: AiRequest, normalizeStructured: ((String) -> String)? = null): AiResponse {
         val structured = request.responseFormat?.let(::JsonStructuredOutput)
         val payload = request.toPayload(structured)
@@ -49,16 +62,20 @@ internal class ChatCompletionsText(
         val message = response.copy(body = choice.message.toString()).decode<ChatMessage>(http.json)
         message.refusal?.let { response.fail(it, "refusal") }
         if (request.hasToolConversation() && choice.finishReason == "tool_calls" && message.toolCalls.isNotEmpty()) {
-            val output = response.chatToolOutput(message.content, message.toolCalls)
-            toolHistory.remember(request.input.size, output, choice.message)
+            val output = response.chatToolOutput(message.content, message.toolCalls).withReasoning(request, message.reasoningContent)
+            toolHistory.remember(request, output, choice.message)
             return AiResponse(output, decoded.usage?.toAiUsage())
         }
         if (choice.finishReason != "stop" || message.toolCalls.isNotEmpty()) {
             response.fail("${http.provider} response finished with ${choice.finishReason}", choice.finishReason)
         }
-        val text = message.content ?: response.fail("${http.provider} response is missing output text")
+        val text = message.content
+        if (text == null || (request.includeReasoning && text.isEmpty() && message.reasoningContent != null)) {
+            response.fail("${http.provider} response is missing output text")
+        }
         val output = if (structured != null && normalizeStructured != null) normalizeStructured(text) else text
-        return response.toAiResponse(listOf(listOf(output)), decoded.usage?.toAiUsage(), structured)
+        val result = response.toAiResponse(listOf(listOf(output)), decoded.usage?.toAiUsage(), structured)
+        return result.copy(output = result.output.withReasoning(request, message.reasoningContent))
     }
 
     fun stream(request: AiRequest, normalizeStructured: ((String) -> String)? = null): Flow<AiStreamEvent> = flow {
@@ -69,7 +86,8 @@ internal class ChatCompletionsText(
         )
         val response = http.streamResponse()
         val text = StringBuilder()
-        val toolDeltas = ChatToolDeltas(maxContextBytes).takeIf { request.hasToolConversation() }
+        val toolConversation = request.hasToolConversation()
+        val deltas = ChatToolDeltas(maxContextBytes).takeIf { toolConversation || request.includeReasoning }
         val normalize = normalizeStructured.takeIf { structured != null }
         // Wait for the first non-whitespace character before deciding whether to emit raw deltas.
         var streamAsReceived: Boolean? = if (normalize == null) true else null
@@ -98,7 +116,9 @@ internal class ChatCompletionsText(
                     }
                     finishReason = reason
                 }
-                choice.delta?.let { toolDeltas?.add(it) }
+                choice.delta?.let { delta ->
+                    if (toolConversation) deltas?.add(delta) else deltas?.addReasoning(delta.reasoningContent)
+                }
                 choice.delta?.content?.takeIf(String::isNotEmpty)?.let { delta ->
                     if (maxContextBytes != null) {
                         textBytes += delta.utf8Size()
@@ -125,7 +145,7 @@ internal class ChatCompletionsText(
                 mcpRound = currentCoroutineContext()[McpRoundContext]?.number,
                 doneReceived = done,
                 partialText = text.toString(),
-                partialToolCalls = toolDeltas?.calls().orEmpty().map { call ->
+                partialToolCalls = deltas?.calls().orEmpty().map { call ->
                     ZaiPartialToolCall(
                         index = checkNotNull(call.index),
                         id = call.id,
@@ -136,11 +156,11 @@ internal class ChatCompletionsText(
             )
         }
         if (!done || finishReason == null) response.fail("${http.provider} stream ended before successful completion")
-        val calls = toolDeltas?.calls().orEmpty()
+        val calls = deltas?.calls().orEmpty()
         if (finishReason == "tool_calls") {
-            if (calls.isEmpty() || toolDeltas == null) response.fail("Chat stream finished without requested tool calls")
-            val output = response.chatToolOutput(text.toString(), calls)
-            toolHistory.remember(request.input.size, output, toolDeltas.message(text.toString(), output, calls))
+            if (calls.isEmpty() || deltas == null) response.fail("Chat stream finished without requested tool calls")
+            val output = response.chatToolOutput(text.toString(), calls).withReasoning(request, deltas.reasoningContent)
+            toolHistory.remember(request, output, deltas.message(text.toString(), output, calls))
             output.forEachIndexed { index, item -> emit(AiStreamEvent.OutputItemCompleted(index, item)) }
             emit(AiStreamEvent.Completed(AiResponse(output, usage)))
             return@flow
@@ -151,8 +171,9 @@ internal class ChatCompletionsText(
         val output = normalize?.invoke(received) ?: received
         val result = response.toAiResponse(listOf(listOf(output)), usage, structured)
         if (streamAsReceived != true) emit(AiStreamEvent.TextDelta(0, 0, output))
-        emit(AiStreamEvent.OutputItemCompleted(0, result.output.single()))
-        emit(AiStreamEvent.Completed(result))
+        val items = result.output.withReasoning(request, deltas?.reasoningContent)
+        items.forEachIndexed { index, item -> emit(AiStreamEvent.OutputItemCompleted(index, item)) }
+        emit(AiStreamEvent.Completed(result.copy(output = items)))
     }
 
     private fun encode(payload: ChatRequest): String {
@@ -165,7 +186,7 @@ internal class ChatCompletionsText(
 
     private fun AiRequest.toPayload(structured: JsonStructuredOutput?): ChatRequest {
         val toolConversation = hasToolConversation()
-        val messages = if (!toolConversation) {
+        val messages = if (!toolConversation && input.none { it is AiReasoningItem }) {
             textMessages(http.provider) { chatContent(it, http.provider, allowsRemoteImageUrls) }
                 .map { chatWireMessage(it.role, it.content) }
         } else {

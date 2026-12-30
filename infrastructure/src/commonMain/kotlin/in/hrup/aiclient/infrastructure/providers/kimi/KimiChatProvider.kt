@@ -1,10 +1,12 @@
 package `in`.hrup.aiclient.infrastructure.providers.kimi
 
 import `in`.hrup.aiclient.AiProviderId
+import `in`.hrup.aiclient.infrastructure.catalog.adapterCapabilities
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.http.inlineRemoteImages
 import `in`.hrup.aiclient.infrastructure.providers.text.ChatCompletionsText
 import `in`.hrup.aiclient.infrastructure.providers.text.TextProviderHttp
+import `in`.hrup.aiclient.infrastructure.providers.text.forProvider
 import `in`.hrup.aiclient.model.generation.AiModel
 import `in`.hrup.aiclient.model.generation.AiRequest
 import `in`.hrup.aiclient.model.generation.AiResponse
@@ -29,10 +31,8 @@ class KimiChatProvider internal constructor(
     constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
         this(transport, apiKey, endpoint, null)
 
-    override fun toolCapabilities(model: AiModel): AiToolCapabilities {
-        val native = model.id == "kimi-k3" || model.id == "kimi-k3.1-pro" || model.id == "kimi-k3.1-pro-highspeed"
-        return AiToolCapabilities(structuredOutput = true, nativeToolCalling = native, streamingToolCalling = native)
-    }
+    override fun toolCapabilities(model: AiModel): AiToolCapabilities =
+        AiProviderId.KIMI.adapterCapabilities(model)
 
     private val chat = ChatCompletionsText(
         TextProviderHttp("Kimi", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens, AiProviderId.KIMI),
@@ -47,23 +47,26 @@ class KimiChatProvider internal constructor(
     )
 
     override suspend fun generate(request: AiRequest): AiResponse =
-        chat.generate(request.inlineRemoteImages(imageTransport, imageMediaTypes), normalizer(request))
+        chat.generate(request.prepareInput(), normalizer(request))
 
     override fun stream(request: AiRequest): Flow<AiStreamEvent> = flow {
-        emitAll(chat.stream(request.inlineRemoteImages(imageTransport, imageMediaTypes), normalizer(request)))
+        emitAll(chat.stream(request.prepareInput(), normalizer(request)))
     }
 
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider {
         val session = chat.toolSession(maxContextBytes)
         return object : StreamingAiProvider {
             override suspend fun generate(request: AiRequest): AiResponse =
-                session.generate(request.inlineRemoteImages(imageTransport, imageMediaTypes), normalizer(request))
+                session.generate(request.prepareInput(), normalizer(request))
 
             override fun stream(request: AiRequest): Flow<AiStreamEvent> = flow {
-                emitAll(session.stream(request.inlineRemoteImages(imageTransport, imageMediaTypes), normalizer(request)))
+                emitAll(session.stream(request.prepareInput(), normalizer(request)))
             }
         }
     }
+
+    private suspend fun AiRequest.prepareInput() =
+        forProvider(AiProviderId.KIMI).inlineRemoteImages(imageTransport, imageMediaTypes)
 
     private fun normalizer(request: AiRequest): ((String) -> String)? =
         if (request.model.id == "kimi-k3") ::unwrapSingletonObject else null

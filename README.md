@@ -4,7 +4,7 @@ aiClient is a Kotlin Multiplatform library for text generation with OpenAI,
 DeepSeek, xAI, Z.ai, Kimi, and Perplexity. It supports request–response
 generation, streaming with Kotlin Flow, Structured Output validated against
 JSON Schema, image analysis with vision-capable models, image generation
-with Black Forest Labs, and tool calls through Local MCP.
+with Black Forest Labs, and tools executed by the application or through Local MCP.
 
 Targets include JVM (server and Desktop), Android (API 24+), iOS arm64, and
 iOS Simulator arm64.
@@ -12,19 +12,60 @@ iOS Simulator arm64.
 See the [API reference](docs/api-reference.md) for request and response contracts,
 MCP behavior, and error handling.
 
+## Contents
+
+- [Installation](#installation) · [What's new in 0.1.16](#whats-new-in-0116) · [Upgrading from 0.1.15](#upgrading-from-0115)
+- [Dependency injection](#dependency-injection) · [Model catalog](#model-catalog) · [Choosing a fallback model](#choosing-a-fallback-model)
+- [Four generation modes](#four-generation-modes) · [Conversation history](#conversation-roles-and-history) · [Provider logging](#final-results-and-provider-logging)
+- [Application-managed tools](#application-managed-tools) · [Local MCP](#local-mcp-and-request-scoped-tools)
+- [Image analysis](#image-analysis) · [BFL image generation](#image-generation-with-black-forest-labs)
+- [Error handling](#error-handling) · [Tests](#tests) · [Development and publishing](#development-and-publishing) · [License](#license)
+
 ## Installation
 
-With `mavenCentral()` in your project's repositories, add this dependency.
-Use `commonMain.dependencies` in a KMP module or the module's
-`dependencies` block in a JVM or Android application.
+To build from a Git tag, map the Gradle module to its repository in the
+consumer's `settings.gradle.kts`.
 
 ```kotlin
-implementation("in.hrup.aiclient:kmp:0.1.15")
+sourceControl {
+    gitRepository(uri("https://github.com/hrupin/aiClient.git")) {
+        producesModule("in.hrup.aiclient:infrastructure")
+    }
+}
 ```
 
-Use a version available in Maven Central. The `kmp` artifact includes
-`core` as a transitive dependency. For domain models and contracts alone,
-use `implementation("in.hrup.aiclient:core:0.1.15")`.
+In a JVM or Android consumer's `build.gradle.kts`, use the dependency below.
+For KMP, put the same `implementation` line in `commonMain.dependencies`.
+Gradle requires the tag `0.1.16` (no `v` prefix). Git installation will
+resolve once that tag is published.
+
+```kotlin
+dependencies {
+    implementation("in.hrup.aiclient:infrastructure:0.1.16")
+}
+```
+
+For Maven Central, add `mavenCentral()` to your dependency repositories and use
+the published artifact `in.hrup.aiclient:kmp`. Git uses the Gradle project
+name `infrastructure`. The published client includes `core` transitively.
+For domain models and contracts alone, use `in.hrup.aiclient:core`.
+
+Maven Central currently provides `implementation("in.hrup.aiclient:kmp:0.1.15")`. Version `0.1.16` will be available after publication.
+
+## What's new in 0.1.16
+
+| API | Use and default |
+| --- | --- |
+| `AiRequest.includeReasoning` | Defaults to `false`. Set it to `true` to carry available opaque reasoning into the next turn. OpenAI, DeepSeek and xAI replay reasoning items. Kimi and Z.ai restore `reasoning_content`. Perplexity replays a function call's signature when supplied on models with external tools. A model may return an answer or call without any reasoning. |
+| `AiRequest.parallelToolCalls` | Defaults to `null`. On listed OpenAI and xAI models, set `false` to request sequential calls or `true` to permit parallel calls. The setting is sent only when the request declares tools. An explicit value on an unsupported model raises `IllegalArgumentException`. |
+| `AiProviderConfig.store` | Defaults to `null`, which preserves the adapter's existing storage setting for each request. OpenAI, xAI and Perplexity accept an explicit `true` or `false`. Other providers reject either value with `IllegalArgumentException`. The provider's retention policy still applies. |
+| `AiClient.capabilities()` | Reads local model metadata on demand. Omitting arguments uses the client's default provider and its configured or built-in default model. Unknown models and BFL return all flags as `false`. |
+
+The existing `reasoningEffort` asks the model how deeply to reason.
+`includeReasoning` controls which continuation data the application receives
+and can send back. See the [request options](docs/api-reference.md#application-managed-tools)
+and [reasoning effort](docs/api-reference.md#reasoning-effort). For the storage
+defaults on each request path, see [response storage](docs/api-reference.md#response-storage).
 
 ## Dependency injection
 
@@ -55,7 +96,7 @@ val ai = AiClient(
             ),
         ),
         mcpServers = mapOf(
-            "catalog" to McpServerConfig(endpoint = "https://agpt.hrup.in/mcp"),
+            "catalog" to McpServerConfig(endpoint = "https://mcp.example.com/mcp"),
         ),
     ),
 )
@@ -120,6 +161,108 @@ and `model` arguments to `generate()` or `stream()`. For BFL, pass
 `modelId` as the `model` argument to `generateImage()`. Model availability
 depends on the provider API and your account. See the [catalog usage
 example](docs/api-reference.md#model-catalog) in the API reference.
+
+## Application-managed tools
+
+With an agent framework such as Google ADK, the application owns the history
+and executes the tools. This example answers a stock question using the
+application's inventory. Pass the same history list on subsequent turns.
+
+```kotlin
+import `in`.hrup.aiclient.AiClient
+import `in`.hrup.aiclient.AiProviderId
+import `in`.hrup.aiclient.infrastructure.structured.parseJsonResponseFormat
+import `in`.hrup.aiclient.model.conversation.*
+import `in`.hrup.aiclient.model.generation.AiModel
+import `in`.hrup.aiclient.model.generation.AiRequest
+import `in`.hrup.aiclient.model.tool.AiTool
+import `in`.hrup.aiclient.model.value.AiValue
+
+suspend fun answerStockQuestion(
+    ai: AiClient,
+    history: MutableList<AiConversationItem>,
+    question: String,
+    inventory: Map<String, Int>,
+): String {
+    val schema = parseJsonResponseFormat(
+        "stock_args",
+        """{"type":"object","properties":{"sku":{"type":"string"}},
+            "required":["sku"],"additionalProperties":false}""",
+    ).schema
+    val tool = AiTool("stock_count", "Look up the number of units in stock", schema)
+    history += AiMessage(AiRole.USER, listOf(AiContentPart.Text(question)))
+    repeat(8) {
+        val request = AiRequest(
+            model = AiModel("gpt-6.1-terra"), input = history.toList(),
+            tools = listOf(tool), includeReasoning = true,
+        )
+        val response = ai.generate(request, AiProviderId.OPENAI)
+        history += response.output
+        val calls = response.output.filterIsInstance<AiToolCall>()
+        if (calls.isEmpty()) return response.content
+        for (call in calls) {
+            val sku = (call.arguments.fields["sku"] as? AiValue.Text)?.value
+            val count = if (call.name == tool.name && sku != null) inventory[sku] else null
+            history += AiToolResult(
+                callId = call.id,
+                content = listOf(AiContentPart.Text(count?.toString() ?: "Unknown tool or SKU")),
+                isError = count == null,
+            )
+        }
+    }
+    error("Agent exceeded eight model turns")
+}
+
+suspend fun checkStock(ai: AiClient): String = answerStockQuestion(
+    ai, mutableListOf(), "Use stock_count to check stock for A17 and B24.",
+    mapOf("A17" to 4, "B24" to 6),
+)
+```
+
+Append the **entire output once**, in its original order, including any
+reasoning items. One response can contain several calls. Return one result
+per call with its original ID before asking the model for the next turn.
+For a stream, take the output from `Completed.response`. With
+[Local MCP](#local-mcp-and-request-scoped-tools), aiClient calls the selected
+tools and sends their results to the model.
+
+### Choosing a fallback model
+
+Choose a model before starting a tool conversation. Here the application
+requires native tools and the option to disable parallel calls. It checks
+its candidates in order, using the bundled capability data.
+
+```kotlin
+import `in`.hrup.aiclient.AiCatalog
+import `in`.hrup.aiclient.AiCatalogModel
+import `in`.hrup.aiclient.AiClient
+
+fun chooseToolModel(ai: AiClient): AiCatalogModel {
+    val candidates = listOf("kimi:kimi-k3", "openai:gpt-6.1-terra", "xai:grok-4.7")
+    return candidates.mapNotNull(AiCatalog::getModel).firstOrNull { model ->
+        val caps = ai.capabilities(model.provider, model.modelId)
+        caps.nativeToolCalling && caps.parallelToolCalls
+    } ?: error("No candidate exposes the parallel-call setting")
+}
+```
+
+Use the selected `provider` and `modelId` for the conversation. aiClient
+leaves the choice to the application and never switches models automatically.
+The lookup requires no key and does not verify account access.
+Reasoning items can be replayed only with the originating provider and model.
+If a tool has already changed application state, do not automatically restart
+the operation on another model. The same action could run twice.
+See the [model capabilities and live results](docs/api-reference.md#model-capabilities).
+
+### Upgrading from 0.1.15
+
+Existing calls keep their request format, responses, stream events and
+errors when the new options are omitted. To recompile an exhaustive Kotlin
+`when` on `AiConversationItem`, add a branch for `is AiReasoningItem`.
+Keep the item in history even if the UI skips it. When `includeReasoning`
+is enabled, `AiResponse.toString()` hides the raw HTTP bodies. Direct reads
+of `request` and `response` can still contain reasoning.
+[Upgrade details](docs/api-reference.md#upgrading-from-0115)
 
 ## Four generation modes
 
@@ -237,7 +380,8 @@ normalized object.
 ## Image analysis
 
 Use a vision-capable model and pass the prompt and image together in a user
-message. The following models are covered by the live vision suite.
+message. The separate opt-in vision suite targets the following models.
+The 0.1.16 text matrix did not test image analysis.
 
 | Provider | Model | Image sources |
 | --- | --- | --- |
@@ -415,8 +559,9 @@ details about the capture behavior.
 
 Use the `AiRequest` overload when you need explicit message roles or a multi-turn
 conversation. Keep the messages in chronological order and store the history in
-your application. For each new turn, add the user's message, send a snapshot of
-the history, and append the assistant messages from the completed response.
+your application. The text-only examples below append the assistant messages
+from the completed response. For turns with tools or reasoning, keep all output
+items as shown in [Application-managed tools](#application-managed-tools).
 
 | Role | Purpose |
 | --- | --- |
@@ -424,7 +569,7 @@ the history, and append the assistant messages from the completed response.
 | `DEVELOPER` | Application instructions on adapters and models that support this role, such as OpenAI Responses. |
 | `USER` | A message from the user. |
 | `ASSISTANT` | A previous model response. |
-| `TOOL` | Represented by `AiToolResult` in the domain model. Use the MCP API below to execute tools through `AiClient`. |
+| `TOOL` | Represented by `AiToolResult` in the domain model. Use the original call ID when returning an application-managed result. |
 
 ### Request–response with history
 
@@ -578,28 +723,55 @@ requests.
 ./gradlew jvmTest
 ```
 
-For live tests, supply the keys from the provider table through the environment
-or the Git-ignored `.env` file in the repository root.
+The five-turn OpenAI test exercises `gpt-6.1-terra` and `gpt-6.2-sol`
+with `reasoningEffort = LOW`. Each model makes two sequential
+application-managed tool calls and returns a final answer in each mode
+(`generate` and `stream`). Two follow-up questions use the complete history.
+The last question has an empty tool list. Each scenario sends up to five
+Responses API requests with `includeReasoning = true` and
+`parallelToolCalls = false`. The last request omits both tool parameters.
+It reads `OPENAI_API_KEY` from the project-root `.env`.
+
+```sh
+./gradlew :infrastructure:openAiSequentialToolsIntegrationTest
+```
+
+In a separate live check with `generate` and `reasoningEffort = HIGH`,
+Terra and Sol each returned two nonempty reasoning items. OpenAI accepted
+the next requests with those items unchanged in their original positions
+(HTTP 200). For nonempty replay in `stream` on Terra and Sol, and in either
+mode on other models that support replay, coverage comes from offline adapter tests.
+
+For the live matrix, supply the keys from the provider table in the Git-ignored
+`.env` file in the repository root.
 
 ```sh
 # All models in the catalog
 ./scripts/test-provider-matrix.sh
 
-# All eight scenarios for one model
+# All applicable scenarios for one model
 ./scripts/test-provider-matrix.sh --tests '*[KIMI/kimi-k3]'
 
-# Four MCP scenarios for one model using a real MCP server
-./scripts/test-provider-matrix.sh -PaiMcpUrl=https://agpt.hrup.in/mcp \
+# One MCP scenario using a real MCP server
+./scripts/test-provider-matrix.sh -PaiMcpUrl=https://mcp.example.com/mcp \
   --tests '*mcp*[KIMI/kimi-k3]'
 ```
 
-The script requires Python 3. It checks four modes without MCP and four with MCP
-for every text model. By default, MCP calls use a simulated server and AI calls
-use the live APIs. The `fixture-model` and `fixture-provider` values come
-from the simulated server. Use `-PaiMcpUrl` to run the MCP scenarios against
-a real server. BFL rows are marked `SKIP`. The summary shows provider, model,
-mode, status, and response or error. The script exits with a nonzero status if
-a check fails.
+The script requires Python 3. For each text model it checks a plain answer,
+a schema-constrained answer, text streaming, one local MCP tool, and one
+application-managed tool with a result. It also requests one 768 × 768 PNG
+from BFL `flux-3-image-klein`. The report marks unsupported combinations
+`не поддерживается` and missing keys `не проверено`. The matrix reads its keys from the project-root `.env`.
+
+The default MCP server is simulated. AI provider calls are billed. Each
+scenario limits provider requests, sets an output budget of 512 text tokens,
+and requests the minimum supported reasoning effort where available. Sonar's
+test requests disable hosted web search to bound costs. Use `-PaiProvider`
+and `-PaiModel` to select catalog entries. The script exits with a nonzero
+status if a check fails.
+
+See the [live results for each catalog model](docs/api-reference.md#live-verification-in-0116)
+and the [0.1.16 verification report](docs/upgrade-0.1.16.md).
 
 You can also run individual integration tasks.
 
@@ -616,6 +788,14 @@ You can also run individual integration tasks.
 | Perplexity | `:infrastructure:perplexityIntegrationTest` |
 | MCP tool discovery | `:infrastructure:mcpToolsIntegrationTest` |
 | OpenAI Remote MCP with Structured Output | `:infrastructure:openAiRemoteMcpIntegrationTest` |
+
+For the two standalone MCP tests, set `AI_MCP_URL` and
+`AI_MCP_SERVER_LABEL` in the project-root `.env`, or pass
+`-PaiMcpUrl` and `-PaiMcpServerLabel` to Gradle. A Gradle property
+overrides the corresponding file setting. If either value is missing,
+the test reports which setting it needs and skips before making a request.
+The OpenAI Remote MCP test expects the configured server to expose
+`get_available_models`.
 
 Use `-PaiModel` to select a model in an individual provider integration test.
 

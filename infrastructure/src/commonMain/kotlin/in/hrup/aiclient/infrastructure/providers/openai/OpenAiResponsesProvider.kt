@@ -1,10 +1,12 @@
 package `in`.hrup.aiclient.infrastructure.providers.openai
 
 import `in`.hrup.aiclient.AiProviderId
+import `in`.hrup.aiclient.infrastructure.catalog.adapterCapabilities
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolCalling
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolDialect
+import `in`.hrup.aiclient.infrastructure.providers.text.forProvider
 import `in`.hrup.aiclient.infrastructure.providers.text.hasToolConversation
 import `in`.hrup.aiclient.infrastructure.http.sse.SseResponseException
 import `in`.hrup.aiclient.infrastructure.http.sse.sse
@@ -50,22 +52,18 @@ class OpenAiResponsesProvider internal constructor(
     private val apiKey: String,
     endpoint: String?,
     maxOutputTokens: Int?,
+    private val store: Boolean? = null,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    internal constructor(transport: HttpTransport, apiKey: String, endpoint: String?, maxOutputTokens: Int?) :
+        this(transport, apiKey, endpoint, maxOutputTokens, null)
+
     constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
         this(transport, apiKey, endpoint, null)
 
     private val endpoint = endpoint ?: DEFAULT_ENDPOINT
 
-    override fun toolCapabilities(model: AiModel): AiToolCapabilities {
-        val native = model.id.startsWith("gpt-6") || model.id.startsWith("gpt-5") ||
-            model.id.startsWith("gpt-4.1") || model.id.startsWith("gpt-4o")
-        return AiToolCapabilities(
-            structuredOutput = true,
-            nativeToolCalling = native,
-            streamingToolCalling = native,
-            toolsWithStructuredOutput = native,
-        )
-    }
+    override fun toolCapabilities(model: AiModel): AiToolCapabilities =
+        AiProviderId.OPENAI.adapterCapabilities(model)
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -78,12 +76,19 @@ class OpenAiResponsesProvider internal constructor(
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
 
     private fun toolAdapter(maxContextBytes: Int? = null) =
-        ResponsesToolCalling(toolHttp, ResponsesToolDialect.OPENAI, maxContextBytes)
+        ResponsesToolCalling(toolHttp, ResponsesToolDialect.OPENAI, maxContextBytes, store = store, missingPlainOutput = { request, _ ->
+            if (request.responseFormat != null) throw StructuredOutputException("Expected one structured output message")
+            throw OpenAiResponsesException("OpenAI response is missing an output message", status, requestId)
+        }) { plain, streaming ->
+            val structured = plain.responseFormat?.let(::JsonStructuredOutput)
+            json.encodeToString(plain.toResponsesRequest(structured).copy(stream = streaming))
+        }
 
     override suspend fun generate(request: AiRequest): AiResponse {
-        if (request.hasToolConversation()) return toolAdapter().generate(request)
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toResponsesRequest(structured)
+        val effective = request.forProvider(AiProviderId.OPENAI)
+        if (effective.hasToolConversation() || effective.includeReasoning) return toolAdapter().generate(effective)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toResponsesRequest(structured)
         val response = transport.execute(endpoint) {
             configureRequest(payload)
             accept(ContentType.Application.Json)
@@ -105,12 +110,13 @@ class OpenAiResponsesProvider internal constructor(
     }
 
     override fun stream(request: AiRequest): Flow<AiStreamEvent> = flow {
-        if (request.hasToolConversation()) {
-            emitAll(toolAdapter().stream(request))
+        val effective = request.forProvider(AiProviderId.OPENAI)
+        if (effective.hasToolConversation() || effective.includeReasoning) {
+            emitAll(toolAdapter().stream(effective))
             return@flow
         }
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toResponsesRequest(structured).copy(stream = true)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toResponsesRequest(structured).copy(stream = true)
         val indices = mutableMapOf<Int, Int>()
         var completed = false
         try {
@@ -244,6 +250,7 @@ class OpenAiResponsesProvider internal constructor(
                 ResponsesText(ResponsesJsonFormat("json_schema", requireNotNull(responseFormat).name, true, it.definition))
             },
             maxOutputTokens = toolHttp.maxOutputTokens,
+            store = store,
             reasoning = toolHttp.reasoningEffort(this)?.let(::ResponsesReasoning),
         )
     }

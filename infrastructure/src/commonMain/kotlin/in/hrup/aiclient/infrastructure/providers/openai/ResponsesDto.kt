@@ -14,6 +14,7 @@ internal data class ResponsesRequest(
     @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
     val reasoning: ResponsesReasoning? = null,
     val text: ResponsesText? = null,
+    val store: Boolean? = null,
 )
 
 @Serializable

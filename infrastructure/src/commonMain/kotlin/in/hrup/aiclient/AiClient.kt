@@ -1,6 +1,7 @@
 package `in`.hrup.aiclient
 
 import `in`.hrup.aiclient.infrastructure.http.HttpExchangeCapture
+import `in`.hrup.aiclient.infrastructure.catalog.directCapabilities
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.mcp.McpToolDiscovery
 import `in`.hrup.aiclient.infrastructure.mcp.generateWithMcpTools
@@ -11,6 +12,7 @@ import `in`.hrup.aiclient.infrastructure.providers.kimi.KimiChatProvider
 import `in`.hrup.aiclient.infrastructure.providers.openai.OpenAiResponsesProvider
 import `in`.hrup.aiclient.infrastructure.providers.perplexity.PerplexityAgentProvider
 import `in`.hrup.aiclient.infrastructure.providers.text.validatedReasoningEffort
+import `in`.hrup.aiclient.infrastructure.providers.text.forProvider
 import `in`.hrup.aiclient.infrastructure.providers.xai.XaiResponsesProvider
 import `in`.hrup.aiclient.infrastructure.providers.zai.ZaiChatProvider
 import `in`.hrup.aiclient.model.conversation.AiContentPart
@@ -25,6 +27,7 @@ import `in`.hrup.aiclient.model.generation.JsonResponseFormat
 import `in`.hrup.aiclient.model.image.AiImageFormat
 import `in`.hrup.aiclient.model.image.AiImageResponse
 import `in`.hrup.aiclient.provider.StreamingAiProvider
+import `in`.hrup.aiclient.provider.AiToolCapabilities
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -37,6 +40,10 @@ import kotlinx.coroutines.flow.flow
  */
 class AiClient(private val httpClient: HttpClient, private val config: AiClientConfig) {
     private val mcpDiscovery = McpToolDiscovery(HttpTransport(httpClient), config.mcpServers, config.mcpToolOptions)
+
+    /** Catalog capabilities for application-managed turns. Does not require a key or contact a provider. */
+    fun capabilities(provider: AiProviderId = config.defaultProvider, model: String? = null): AiToolCapabilities =
+        provider.directCapabilities(AiModel(model ?: config.providers[provider]?.defaultModel ?: provider.defaultModelId))
 
     suspend fun generateImage(
         prompt: String,
@@ -57,6 +64,7 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
     ): AiImageResponse {
         val provider = AiProviderId.BFL
         val settings = config.providers[provider]
+        validateStore(provider, settings)
         val key = apiKey(provider, settings)
         val transport = HttpTransport(httpClient)
         val adapter = settings?.endpoint?.let { BflImageProvider(transport, key, it) }
@@ -81,7 +89,7 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
     ): AiResponse {
         val capture = HttpExchangeCapture()
         val adapter = adapter(provider, HttpTransport(httpClient, capture))
-        val effectiveRequest = request.withReasoningDefault(provider)
+        val effectiveRequest = request.forProvider(provider).withReasoningDefault(provider)
         return adapter.generateWithMcpTools(effectiveRequest, mcpDiscovery.discover(mcpTools), config.mcpToolOptions)
             .withRequestDetails(provider, request, capture)
     }
@@ -104,7 +112,7 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
         return flow {
             val capture = HttpExchangeCapture()
             val adapter = adapter(provider, HttpTransport(httpClient, capture))
-            val effectiveRequest = request.withReasoningDefault(provider)
+            val effectiveRequest = request.forProvider(provider).withReasoningDefault(provider)
             adapter.streamWithMcpTools(effectiveRequest, mcpDiscovery.discover(selection), config.mcpToolOptions).collect { event ->
                 emit(when (event) {
                     is AiStreamEvent.Completed -> event.copy(response = event.response.withRequestDetails(provider, request, capture))
@@ -130,6 +138,7 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
         model = request.model.id,
         request = capture.requestBody,
         response = capture.responseBody(),
+        redactHttpBodies = request.includeReasoning,
     )
 
     private fun textRequest(prompt: String, provider: AiProviderId, model: String?, format: JsonResponseFormat?) =
@@ -142,20 +151,28 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
     private fun adapter(provider: AiProviderId, transport: HttpTransport): StreamingAiProvider {
         val settings = config.providers[provider]
         require(provider != AiProviderId.BFL) { "BFL image generation is available through generateImage()" }
+        validateStore(provider, settings)
         val key = apiKey(provider, settings)
         val endpoint = settings?.endpoint
         val maxOutputTokens = settings?.maxOutputTokens
         return when (provider) {
-            AiProviderId.OPENAI -> OpenAiResponsesProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.OPENAI -> OpenAiResponsesProvider(transport, key, endpoint, maxOutputTokens, settings?.store)
             AiProviderId.DEEPSEEK -> DeepSeekResponsesProvider(transport, key, endpoint, maxOutputTokens)
-            AiProviderId.XAI -> XaiResponsesProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.XAI -> XaiResponsesProvider(transport, key, endpoint, maxOutputTokens, settings?.store)
             AiProviderId.ZAI -> ZaiChatProvider(transport, key, endpoint, maxOutputTokens)
             AiProviderId.KIMI -> KimiChatProvider(transport, key, endpoint, maxOutputTokens)
-            AiProviderId.PERPLEXITY -> PerplexityAgentProvider(transport, key, endpoint, maxOutputTokens)
+            AiProviderId.PERPLEXITY -> PerplexityAgentProvider(transport, key, endpoint, maxOutputTokens, settings?.store)
             AiProviderId.BFL -> error("BFL is an image provider")
         }
     }
 
     private fun apiKey(provider: AiProviderId, settings: AiProviderConfig?): String =
         settings?.apiKey?.takeIf(String::isNotBlank) ?: throw MissingAiApiKeyException(provider)
+
+    private fun validateStore(provider: AiProviderId, settings: AiProviderConfig?) {
+        require(settings?.store == null || provider == AiProviderId.OPENAI ||
+            provider == AiProviderId.XAI || provider == AiProviderId.PERPLEXITY) {
+            "store is not supported for ${provider.name}"
+        }
+    }
 }

@@ -4,6 +4,8 @@ import `in`.hrup.aiclient.model.conversation.AiContentPart
 import `in`.hrup.aiclient.model.conversation.AiConversationItem
 import `in`.hrup.aiclient.model.conversation.AiImageSource
 import `in`.hrup.aiclient.model.conversation.AiMessage
+import `in`.hrup.aiclient.model.conversation.AiReasoningItem
+import `in`.hrup.aiclient.infrastructure.providers.text.ProviderReasoning
 import `in`.hrup.aiclient.model.conversation.AiToolCall
 import `in`.hrup.aiclient.model.conversation.AiToolResult
 import `in`.hrup.aiclient.model.value.AiValue
@@ -13,6 +15,7 @@ internal class McpSizeBudget(private var remaining: Int, private val label: Stri
     fun item(item: AiConversationItem) {
         spend(1)
         when (item) {
+            is AiReasoningItem -> if (item is ProviderReasoning) text(item.payload.toString())
             is AiMessage -> parts(item.content)
             is AiToolCall -> {
                 text(item.id)

@@ -28,6 +28,10 @@ class AiProviderConfig(
     var reasoningEffort: ReasoningEffort? = null
         private set
 
+    /** Overrides response storage for providers that expose this setting. */
+    var store: Boolean? = null
+        private set
+
     constructor(
         apiKey: String? = null,
         defaultModel: String? = null,
@@ -38,14 +42,17 @@ class AiProviderConfig(
         this.maxOutputTokens = maxOutputTokens
     }
 
+    @OptIn(ExperimentalVersionOverloading::class)
     constructor(
         apiKey: String? = null,
         defaultModel: String? = null,
         endpoint: String? = null,
         maxOutputTokens: Int? = null,
-        reasoningEffort: ReasoningEffort?,
+        reasoningEffort: ReasoningEffort? = null,
+        @IntroducedAt("0.1.16") store: Boolean? = null,
     ) : this(apiKey, defaultModel, endpoint, maxOutputTokens) {
         this.reasoningEffort = reasoningEffort
+        this.store = store
     }
 }
 

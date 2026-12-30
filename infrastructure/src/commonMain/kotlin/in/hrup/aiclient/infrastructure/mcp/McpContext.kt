@@ -7,6 +7,7 @@ import `in`.hrup.aiclient.model.conversation.AiToolResult
 import `in`.hrup.aiclient.model.conversation.AiContentPart
 import `in`.hrup.aiclient.model.conversation.AiMessage
 import `in`.hrup.aiclient.model.conversation.AiRole
+import `in`.hrup.aiclient.model.conversation.AiReasoningItem
 import `in`.hrup.aiclient.model.generation.AiRequest
 import `in`.hrup.aiclient.model.generation.JsonResponseFormat
 import `in`.hrup.aiclient.model.tool.AiTool
@@ -99,7 +100,7 @@ internal class McpConversationContext(
                     }
                     AiMessage(AiRole.USER, listOf(AiContentPart.Text("MCP tool result (JSON data):\n$data")))
                 }
-                is AiMessage -> null
+                is AiMessage, is AiReasoningItem -> null
             }
         }
         return original.input + results

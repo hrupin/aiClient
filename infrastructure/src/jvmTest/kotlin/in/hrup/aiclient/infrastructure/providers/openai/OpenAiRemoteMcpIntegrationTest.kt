@@ -2,6 +2,8 @@ package `in`.hrup.aiclient.infrastructure.providers.openai
 
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.http.createHttpClient
+import `in`.hrup.aiclient.infrastructure.providers.McpLiveSettings
+import `in`.hrup.aiclient.infrastructure.providers.loadMcpLiveSettings
 import `in`.hrup.aiclient.infrastructure.structured.JsonStructuredOutput
 import `in`.hrup.aiclient.infrastructure.structured.parseJsonResponseFormat
 import io.ktor.client.request.bearerAuth
@@ -28,7 +30,6 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class OpenAiRemoteMcpIntegrationTest {
-    private val serverLabel = "agentgpt"
     private val toolName = "get_available_models"
     private val schema = """
         {
@@ -56,9 +57,10 @@ class OpenAiRemoteMcpIntegrationTest {
 
     @Test
     fun callsRemoteToolAndReturnsStructuredModels() = runBlocking {
+        val server = loadMcpLiveSettings()
         val (apiKey, model) = loadOpenAiLiveSettings()
         val validation = JsonStructuredOutput(parseJsonResponseFormat("available_models", schema))
-        val payload = request(model, validation.definition)
+        val payload = request(model, validation.definition, server)
         createHttpClient().use { client ->
             val response = withTimeout(90_000) {
                 HttpTransport(client).execute("https://api.openai.com/v1/responses") {
@@ -76,7 +78,7 @@ class OpenAiRemoteMcpIntegrationTest {
             val call = assertNotNull(items.firstOrNull {
                 it["type"]?.jsonPrimitive?.content == "mcp_call" &&
                     it["name"]?.jsonPrimitive?.content == toolName &&
-                    it["server_label"]?.jsonPrimitive?.content == serverLabel
+                    it["server_label"]?.jsonPrimitive?.content == server.serverLabel
             }, "OpenAI did not call $toolName")
             assertTrue(call["error"] == null || call["error"] == JsonNull, "MCP call failed: ${call["error"]}")
             assertTrue(!call["output"]?.takeUnless { it == JsonNull }?.jsonPrimitive?.content.isNullOrBlank())
@@ -90,7 +92,7 @@ class OpenAiRemoteMcpIntegrationTest {
         }
     }
 
-    private fun request(model: String, schema: JsonObject): JsonObject = buildJsonObject {
+    private fun request(model: String, schema: JsonObject, server: McpLiveSettings): JsonObject = buildJsonObject {
         put("model", model)
         put("store", false)
         put("input", "Call $toolName once. Return every model from the tool in the same order. " +
@@ -98,15 +100,15 @@ class OpenAiRemoteMcpIntegrationTest {
         putJsonArray("tools") {
             add(buildJsonObject {
                 put("type", "mcp")
-                put("server_label", serverLabel)
-                put("server_url", "https://agpt.hrup.in/mcp")
+                put("server_label", server.serverLabel)
+                put("server_url", server.endpoint)
                 put("require_approval", "never")
                 putJsonArray("allowed_tools") { add(toolName) }
             })
         }
         putJsonObject("tool_choice") {
             put("type", "mcp")
-            put("server_label", serverLabel)
+            put("server_label", server.serverLabel)
             put("name", toolName)
         }
         putJsonObject("text") {

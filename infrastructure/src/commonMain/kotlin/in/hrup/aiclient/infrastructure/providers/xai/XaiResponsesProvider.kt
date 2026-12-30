@@ -1,10 +1,12 @@
 package `in`.hrup.aiclient.infrastructure.providers.xai
 
 import `in`.hrup.aiclient.AiProviderId
+import `in`.hrup.aiclient.infrastructure.catalog.adapterCapabilities
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolCalling
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolDialect
+import `in`.hrup.aiclient.infrastructure.providers.text.forProvider
 import `in`.hrup.aiclient.infrastructure.providers.text.hasToolConversation
 import `in`.hrup.aiclient.infrastructure.providers.text.TextMessage
 import `in`.hrup.aiclient.infrastructure.providers.text.TextProviderHttp
@@ -33,14 +35,16 @@ class XaiResponsesProvider internal constructor(
     apiKey: String,
     endpoint: String?,
     maxOutputTokens: Int?,
+    private val store: Boolean? = null,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    internal constructor(transport: HttpTransport, apiKey: String, endpoint: String?, maxOutputTokens: Int?) :
+        this(transport, apiKey, endpoint, maxOutputTokens, null)
+
     constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
         this(transport, apiKey, endpoint, null)
 
-    override fun toolCapabilities(model: AiModel): AiToolCapabilities {
-        val native = model.id == "grok-4.7" || model.id == "grok-4.6"
-        return AiToolCapabilities(structuredOutput = true, nativeToolCalling = native, streamingToolCalling = native)
-    }
+    override fun toolCapabilities(model: AiModel): AiToolCapabilities =
+        AiProviderId.XAI.adapterCapabilities(model)
 
     private val http = TextProviderHttp("xAI", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens, AiProviderId.XAI)
     private val metadataTypes = setOf("reasoning")
@@ -48,21 +52,26 @@ class XaiResponsesProvider internal constructor(
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
 
     private fun toolAdapter(maxContextBytes: Int? = null) =
-        ResponsesToolCalling(http, ResponsesToolDialect.XAI, maxContextBytes)
+        ResponsesToolCalling(http, ResponsesToolDialect.XAI, maxContextBytes, store = store) { plain, streaming ->
+            val structured = plain.responseFormat?.let(::JsonStructuredOutput)
+            http.json.encodeToString(plain.toPayload(structured).copy(stream = streaming))
+        }
 
     override suspend fun generate(request: AiRequest): AiResponse {
-        if (request.hasToolConversation()) return toolAdapter().generate(request)
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toPayload(structured)
+        val effective = request.forProvider(AiProviderId.XAI)
+        if (effective.hasToolConversation() || effective.includeReasoning) return toolAdapter().generate(effective)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toPayload(structured)
         return http.generateResponses(http.json.encodeToString(payload), structured, metadataTypes)
     }
     override fun stream(request: AiRequest): Flow<AiStreamEvent> = flow {
-        if (request.hasToolConversation()) {
-            emitAll(toolAdapter().stream(request))
+        val effective = request.forProvider(AiProviderId.XAI)
+        if (effective.hasToolConversation() || effective.includeReasoning) {
+            emitAll(toolAdapter().stream(effective))
             return@flow
         }
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toPayload(structured).copy(stream = true)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toPayload(structured).copy(stream = true)
         emitAll(http.streamResponses(http.json.encodeToString(payload), structured, metadataTypes))
     }
 
@@ -73,7 +82,7 @@ class XaiResponsesProvider internal constructor(
             reasoning = http.reasoningEffort(this)?.let(::ResponsesReasoning),
             model = model.id,
             input = input,
-            store = if (input.any { it.content is JsonArray }) false else null,
+            store = store ?: if (input.any { it.content is JsonArray }) false else null,
             text = structured?.let { XaiText(XaiFormat("json_schema", requireNotNull(responseFormat).name, it.definition, strict = true)) },
         )
     }

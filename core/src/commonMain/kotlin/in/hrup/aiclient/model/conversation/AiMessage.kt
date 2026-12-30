@@ -2,6 +2,14 @@ package `in`.hrup.aiclient.model.conversation
 
 sealed interface AiConversationItem
 
+/** Provider-owned continuation data. Keep this item in its original position in history. */
+abstract class AiReasoningItem protected constructor(
+    val provider: String,
+    val model: String,
+) : AiConversationItem {
+    final override fun toString(): String = "AiReasoningItem(provider=$provider, model=$model)"
+}
+
 enum class AiRole {
     SYSTEM,
     DEVELOPER,

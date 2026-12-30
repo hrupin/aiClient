@@ -4,6 +4,7 @@ import `in`.hrup.aiclient.infrastructure.structured.toJson
 import `in`.hrup.aiclient.model.conversation.AiContentPart
 import `in`.hrup.aiclient.model.conversation.AiConversationItem
 import `in`.hrup.aiclient.model.conversation.AiMessage
+import `in`.hrup.aiclient.model.conversation.AiReasoningItem
 import `in`.hrup.aiclient.model.conversation.AiRole
 import `in`.hrup.aiclient.model.conversation.AiToolCall
 import `in`.hrup.aiclient.model.conversation.AiToolResult
@@ -56,7 +57,9 @@ internal class ChatToolHistory(
         var index = 0
         while (index < request.input.size) {
             val turn = history[index]
-            if (turn != null && request.input.subList(index, minOf(request.input.size, index + turn.items.size)) == turn.items) {
+            if (turn != null && (!request.includeReasoning || turn.model == request.model.id) &&
+                request.input.subList(index, minOf(request.input.size, index + turn.items.size)) == turn.items
+            ) {
                 add(turn.message)
                 index += turn.items.size
                 continue
@@ -70,6 +73,15 @@ internal class ChatToolHistory(
                     val calls = (message["tool_calls"] as? JsonArray).orEmpty() + item.toChatCall()
                     add(JsonObject(message + ("tool_calls" to JsonArray(calls))))
                 }
+                is AiReasoningItem -> {
+                    val payload = (item as? ProviderReasoning)?.payload ?: continue
+                    val assistant = lastOrNull()?.takeIf { it.text("role") == "assistant" } ?: continue
+                    // Match all IDs in order so trimmed/rearranged history cannot attach reasoning to a different call.
+                    val ids = (assistant["tool_calls"] as? JsonArray).orEmpty().map { (it as JsonObject).getValue("id") }
+                    if (payload["call_ids"] == JsonArray(ids)) {
+                        this[lastIndex] = JsonObject(assistant + ("reasoning_content" to payload.getValue("reasoning_content")))
+                    }
+                }
                 is AiToolResult -> add(buildJsonObject {
                     put("role", "tool")
                     put("tool_call_id", item.callId)
@@ -82,15 +94,15 @@ internal class ChatToolHistory(
         }
     }
 
-    fun remember(index: Int, items: List<AiConversationItem>, message: JsonObject) {
+    fun remember(request: AiRequest, items: List<AiConversationItem>, message: JsonObject) {
         if (maxContextBytes == null) return
         val bytes = message.toString().utf8Size()
         check(bytes <= maxContextBytes - retainedBytes) { "Chat tool continuation exceeds the context size limit" }
-        history[index] = ChatReplay(items, message)
+        history[request.input.size] = ChatReplay(request.model.id, items, message)
         retainedBytes += bytes
     }
 
-    private class ChatReplay(val items: List<AiConversationItem>, val message: JsonObject)
+    private class ChatReplay(val model: String, val items: List<AiConversationItem>, val message: JsonObject)
 }
 
 internal fun TextHttpResponse.chatToolOutput(
@@ -110,11 +122,19 @@ internal fun TextHttpResponse.chatToolOutput(
 
 internal class ChatToolDeltas(private val maxContextBytes: Int?) {
     private val calls = mutableMapOf<Int, Call>()
-    private val thinking = StringBuilder()
+    private var thinking: StringBuilder? = null
+    val reasoningContent: String? get() = thinking?.toString()
     private var bytes = 0L
 
+    fun addReasoning(text: String?) {
+        if (text != null) {
+            val buffer = thinking ?: StringBuilder().also { thinking = it }
+            buffer.append(checked(text))
+        }
+    }
+
     fun add(delta: ChatMessage) {
-        delta.reasoningContent?.let { thinking.append(checked(it)) }
+        addReasoning(delta.reasoningContent)
         delta.toolCalls.forEach { chunk ->
             val index = chunk.index ?: error("Missing streamed chat tool index")
             val call = calls.getOrPut(index) { Call() }
@@ -143,7 +163,9 @@ internal class ChatToolDeltas(private val maxContextBytes: Int?) {
         buildJsonObject {
             put("role", "assistant")
             put("content", text.takeIf { it.isNotEmpty() }?.let(::JsonPrimitive) ?: JsonNull)
-            if (thinking.isNotEmpty()) put("reasoning_content", thinking.toString())
+            reasoningContent?.let {
+                if (it.isNotEmpty() || output.any { item -> item is AiReasoningItem }) put("reasoning_content", it)
+            }
             val wireCalls = output.filterIsInstance<AiToolCall>().zip(calls).map { (call, completed) ->
                 call.toChatCall(requireNotNull(completed.function?.arguments))
             }

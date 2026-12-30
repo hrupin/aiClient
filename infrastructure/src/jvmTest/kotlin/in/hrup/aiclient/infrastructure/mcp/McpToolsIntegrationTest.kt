@@ -5,6 +5,7 @@ import `in`.hrup.aiclient.infrastructure.http.HttpStreamPart
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.http.createHttpClient
 import `in`.hrup.aiclient.infrastructure.http.sse.SseDecoder
+import `in`.hrup.aiclient.infrastructure.providers.loadMcpLiveSettings
 import `in`.hrup.aiclient.infrastructure.structured.JsonStructuredOutput
 import `in`.hrup.aiclient.infrastructure.structured.parseJsonResponseFormat
 import io.ktor.client.request.HttpRequestBuilder
@@ -34,8 +35,9 @@ class McpToolsIntegrationTest {
 
     @Test
     fun listsToolsWithInputSchemas() = runBlocking {
+        val server = loadMcpLiveSettings()
         createHttpClient().use { client ->
-            val mcp = McpToolsProbe(HttpTransport(client))
+            val mcp = McpToolsProbe(HttpTransport(client), server.endpoint)
             val result = withTimeout(30_000) { mcp.listTools() }
             JsonStructuredOutput(parseJsonResponseFormat("mcp_tools", listSchema)).validate(result.toString())
             println(prettyJson.encodeToString(result))
@@ -66,8 +68,7 @@ class McpToolsIntegrationTest {
     """.trimIndent()
 }
 
-private class McpToolsProbe(private val transport: HttpTransport) {
-    private val endpoint = "https://agpt.hrup.in/mcp"
+private class McpToolsProbe(private val transport: HttpTransport, private val endpoint: String) {
     private var version: String? = null
     private var session: String? = null
     private var nextId = 0
@@ -81,7 +82,7 @@ private class McpToolsProbe(private val transport: HttpTransport) {
               "clientInfo":{"name":"aiClient integration test","version":"1.0"}
             }
         """.trimIndent()) as JsonObject)
-        // This server omits protocolVersion in its initialize response.
+        // Fall back to the requested version if the server omits it.
         version = (initialized["protocolVersion"] as? JsonPrimitive)?.content ?: requestedVersion
         assertTrue(version in setOf("2025-11-25", "2025-06-18", "2025-03-26"), "Unsupported MCP revision: $version")
         assertIs<JsonObject>(assertIs<JsonObject>(initialized["capabilities"])["tools"])

@@ -1,11 +1,13 @@
 package `in`.hrup.aiclient.infrastructure.providers.text
 
+import `in`.hrup.aiclient.AiProviderId
 import `in`.hrup.aiclient.infrastructure.structured.JsonStructuredOutput
 import `in`.hrup.aiclient.infrastructure.structured.toAiObject
 import `in`.hrup.aiclient.infrastructure.structured.toJson
 import `in`.hrup.aiclient.model.conversation.AiContentPart
 import `in`.hrup.aiclient.model.conversation.AiConversationItem
 import `in`.hrup.aiclient.model.conversation.AiMessage
+import `in`.hrup.aiclient.model.conversation.AiReasoningItem
 import `in`.hrup.aiclient.model.conversation.AiRole
 import `in`.hrup.aiclient.model.conversation.AiToolCall
 import `in`.hrup.aiclient.model.conversation.AiToolResult
@@ -34,14 +36,15 @@ internal fun AiRequest.hasToolConversation(): Boolean =
     tools.isNotEmpty() || input.any { it is AiToolCall || it is AiToolResult }
 
 internal enum class ResponsesToolDialect(
+    val provider: AiProviderId,
     val encryptedReasoning: Boolean = false,
     val storeParameter: Boolean = false,
     val functionStrictParameter: Boolean = false,
 ) {
-    OPENAI(encryptedReasoning = true, storeParameter = true, functionStrictParameter = true),
-    XAI(encryptedReasoning = true, storeParameter = true, functionStrictParameter = true),
-    DEEPSEEK,
-    PERPLEXITY(storeParameter = true),
+    OPENAI(AiProviderId.OPENAI, encryptedReasoning = true, storeParameter = true, functionStrictParameter = true),
+    XAI(AiProviderId.XAI, encryptedReasoning = true, storeParameter = true, functionStrictParameter = true),
+    DEEPSEEK(AiProviderId.DEEPSEEK),
+    PERPLEXITY(AiProviderId.PERPLEXITY, storeParameter = true),
 }
 
 /** Responses wire format. Scoped instances retain provider-specific continuation data. */
@@ -50,21 +53,27 @@ internal class ResponsesToolCalling(
     private val dialect: ResponsesToolDialect,
     private val maxContextBytes: Int? = null,
     private val builtInTools: (AiModel) -> List<JsonObject> = { emptyList() },
+    private val store: Boolean? = null,
+    private val missingPlainOutput: TextHttpResponse.(AiRequest, Boolean) -> Nothing =
+        { _, _ -> fail("$provider response is missing output text") },
+    private val plainPayload: (AiRequest, Boolean) -> String,
 ) : StreamingAiProvider {
     private val history = mutableMapOf<Int, Replay>()
     private var retainedWireBytes = 0
 
     override suspend fun generate(request: AiRequest): AiResponse {
-        val response = http.post(payload(request, streaming = false))
-        return response.toToolResponse(request, response.decode<ToolResponse>(http.json))
+        val effective = request.forProvider(dialect.provider)
+        val response = http.post(payload(effective, streaming = false))
+        return response.toToolResponse(effective, response.decode<ToolResponse>(http.json), streaming = false)
     }
 
     override fun stream(request: AiRequest): Flow<AiStreamEvent> = flow {
+        val effective = request.forProvider(dialect.provider)
         val response = http.streamResponse()
         val arguments = ResponsesArgumentFragments(maxContextBytes)
         val indices = mutableMapOf<Int, Int>()
         var completed = false
-        http.stream(payload(request, streaming = true)).transformWhile { frame ->
+        http.stream(payload(effective, streaming = true)).transformWhile { frame ->
             val eventResponse = http.streamResponse(frame.data)
             val event = eventResponse.decode<ToolStreamEvent>(http.json)
             fun index() = event.outputIndex ?: response.fail("Missing tool stream output index")
@@ -80,6 +89,7 @@ internal class ResponsesToolCalling(
                             item().text("arguments")?.let { arguments.append(index(), it) }
                         }
                         "message" -> outputIndex()
+                        "reasoning" -> if (effective.includeReasoning) outputIndex()
                     }
                 }
                 "response.function_call_arguments.delta" ->
@@ -94,7 +104,7 @@ internal class ResponsesToolCalling(
                 "response.output_item.done" -> {
                     val item = item()
                     val complete = if (item.text("type") == "function_call") arguments.complete(index(), item) else item
-                    response.toItem(complete)?.let { emit(AiStreamEvent.OutputItemCompleted(outputIndex(), it)) }
+                    response.toItem(complete, effective)?.let { emit(AiStreamEvent.OutputItemCompleted(outputIndex(), it)) }
                 }
                 "response.completed" -> {
                     val terminal = terminal()
@@ -102,7 +112,14 @@ internal class ResponsesToolCalling(
                         if (item.text("type") == "function_call") arguments.complete(index, item) else item
                     }
                     completed = true
-                    emit(AiStreamEvent.Completed(response.toToolResponse(request, terminal.copy(output = output))))
+                    val result = response.toToolResponse(effective, terminal.copy(output = output), streaming = true)
+                    // Perplexity attaches continuation signatures to function calls. Expose their
+                    // opaque envelope after the regular items so already emitted indices stay valid.
+                    val signatures = result.output.lastOrNull() as? ProviderReasoning
+                    if (dialect == ResponsesToolDialect.PERPLEXITY && signatures?.payload?.containsKey(SIGNATURES) == true) {
+                        emit(AiStreamEvent.OutputItemCompleted(result.output.lastIndex, signatures))
+                    }
+                    emit(AiStreamEvent.Completed(result))
                 }
                 "response.incomplete", "response.failed" -> response.failFrom(
                     terminal().errorEnvelope(), "AI tool response status: ${terminal().status}", terminal().incompleteDetails?.reason,
@@ -116,17 +133,27 @@ internal class ResponsesToolCalling(
 
     private fun payload(request: AiRequest, streaming: Boolean): String {
         require(request.input.isNotEmpty()) { "${http.provider} input must contain a message" }
+        if (maxContextBytes == null && request.includeReasoning && !request.hasToolConversation()) {
+            return plainReasoningPayload(request, streaming)
+        }
+        val signatures = signaturesIn(request)
         val encoded = buildJsonObject {
             put("model", request.model.id)
             put("input", buildJsonArray {
                 var index = 0
                 while (index < request.input.size) {
                     val replay = history[index]
-                    if (replay != null && request.input.subList(index, minOf(request.input.size, index + replay.mapped.size)) == replay.mapped) {
+                    if (replay != null && (!request.includeReasoning || replay.model == request.model) &&
+                        request.input.subList(index, minOf(request.input.size, index + replay.mapped.size)) == replay.mapped
+                    ) {
                         replay.wire.forEach { add(it) }
                         index += replay.mapped.size
                     } else {
-                        add(request.input[index++].toWire())
+                        when (val item = request.input[index++]) {
+                            is ProviderReasoning -> if (dialect != ResponsesToolDialect.PERPLEXITY) add(item.payload)
+                            is AiReasoningItem -> Unit
+                            else -> add(item.toWire(signatures))
+                        }
                     }
                 }
             })
@@ -135,7 +162,8 @@ internal class ResponsesToolCalling(
             http.reasoningEffort(request)?.let { effort ->
                 put("reasoning", buildJsonObject { put("effort", effort) })
             }
-            if (dialect.storeParameter) put("store", false)
+            if (dialect.storeParameter) put("store", store ?: false)
+            if (request.tools.isNotEmpty()) request.parallelToolCalls?.let { put("parallel_tool_calls", it) }
             if (dialect.encryptedReasoning) put("include", buildJsonArray { add(JsonPrimitive("reasoning.encrypted_content")) })
             val hostedTools = builtInTools(request.model)
             if (hostedTools.isNotEmpty() || request.tools.isNotEmpty()) {
@@ -179,13 +207,56 @@ internal class ResponsesToolCalling(
         return encoded
     }
 
-    private fun TextHttpResponse.toToolResponse(request: AiRequest, response: ToolResponse): AiResponse {
+    private fun plainReasoningPayload(request: AiRequest, streaming: Boolean): String {
+        // Let the ordinary adapter validate roles, model and multimodal content, and
+        // serialize its own structured format, token budget, stream flag and defaults.
+        val messages = request.input.filterIsInstance<AiMessage>()
+        val original = http.json.parseToJsonElement(plainPayload(request.copy(input = messages), streaming)) as JsonObject
+        val encodedMessages = (original.getValue("input") as JsonArray).iterator()
+        return buildJsonObject {
+            original.forEach { (key, value) -> put(key, value) }
+            put("input", buildJsonArray {
+                for (item in request.input) when (item) {
+                    is AiMessage -> add(encodedMessages.next())
+                    is ProviderReasoning -> if (dialect != ResponsesToolDialect.PERPLEXITY) add(item.payload)
+                    else -> Unit
+                }
+            })
+            if (dialect.encryptedReasoning) put("include", buildJsonArray { add(JsonPrimitive("reasoning.encrypted_content")) })
+        }.toString()
+    }
+
+    private fun signaturesIn(request: AiRequest): Map<String, JsonElement> {
+        if (dialect != ResponsesToolDialect.PERPLEXITY || !request.includeReasoning) return emptyMap()
+        return buildMap {
+            for (item in request.input.filterIsInstance<ProviderReasoning>()) {
+                (item.payload[SIGNATURES] as? JsonObject)?.let { putAll(it) }
+            }
+        }
+    }
+
+    private fun TextHttpResponse.toToolResponse(request: AiRequest, response: ToolResponse, streaming: Boolean): AiResponse {
         if (response.status != "completed" || (response.error != null && response.error != JsonNull)) {
             failFrom(response.errorEnvelope(), "AI tool response status: ${response.status}", response.incompleteDetails?.reason)
         }
-        val output = response.output.mapNotNull { toItem(it) }
+        val output = response.output.mapNotNull { toItem(it, request) }.toMutableList()
+        if (request.includeReasoning && dialect == ResponsesToolDialect.PERPLEXITY) {
+            val signatures = buildJsonObject {
+                for (item in response.output) {
+                    if (item.text("type") != "function_call") continue
+                    val signature = item.text("thought_signature") ?: continue
+                    put(item.text("call_id") ?: fail("Missing function call ID"), signature)
+                }
+            }
+            if (signatures.isNotEmpty()) {
+                output += ProviderReasoning(dialect.provider, request.model.id, JsonObject(mapOf(SIGNATURES to signatures)))
+            }
+        }
         val calls = output.filterIsInstance<AiToolCall>()
-        if (output.isEmpty()) fail("AI tool response is missing output")
+        if (calls.isEmpty() && output.none { it is AiMessage }) {
+            if (maxContextBytes == null && !request.hasToolConversation()) missingPlainOutput(request, streaming)
+            fail("AI tool response is missing output")
+        }
         if (maxContextBytes != null && calls.isNotEmpty()) {
             val wire = if (dialect == ResponsesToolDialect.PERPLEXITY) {
                 response.output.filter { it.text("type") == "message" || it.text("type") == "function_call" }
@@ -195,10 +266,10 @@ internal class ResponsesToolCalling(
             val bytes = wire.sumOf { it.toString().utf8Size().toLong() }
             if (bytes > maxContextBytes - retainedWireBytes) fail("AI tool continuation exceeds the context size limit")
             retainedWireBytes += bytes.toInt()
-            history[request.input.size] = Replay(output, wire)
+            history[request.input.size] = Replay(request.model, output, wire)
         }
         val structured = request.responseFormat?.takeIf { calls.isEmpty() }?.let {
-            val message = output.singleOrNull() as? AiMessage ?: fail("Expected one structured output message")
+            val message = output.filterIsInstance<AiMessage>().singleOrNull() ?: fail("Expected one structured output message")
             JsonStructuredOutput(it).validate(message.content.filterIsInstance<AiContentPart.Text>().joinToString("") { part -> part.text })
         }
         val sources = if (dialect == ResponsesToolDialect.PERPLEXITY) {
@@ -207,8 +278,8 @@ internal class ResponsesToolCalling(
         return AiResponse(output, response.usage?.toAiUsage(), structured, searchSources = sources)
     }
 
-    private fun TextHttpResponse.toItem(item: JsonObject): AiConversationItem? = when (item.text("type")) {
-        "reasoning" -> null
+    private fun TextHttpResponse.toItem(item: JsonObject, request: AiRequest): AiConversationItem? = when (item.text("type")) {
+        "reasoning" -> if (request.includeReasoning) ProviderReasoning(dialect.provider, request.model.id, item) else null
         "search_results", "web_search_call", "fetch_url_call" ->
             if (dialect == ResponsesToolDialect.PERPLEXITY) null else fail("Unsupported AI tool response item")
         "message" -> {
@@ -230,7 +301,7 @@ internal class ResponsesToolCalling(
         else -> fail("Unsupported AI tool response item")
     }
 
-    private fun AiConversationItem.toWire(): JsonObject = buildJsonObject {
+    private fun AiConversationItem.toWire(signatures: Map<String, JsonElement>): JsonObject = buildJsonObject {
         when (val item = this@toWire) {
             is AiMessage -> {
                 require(item.content.isNotEmpty()) { "AI messages must contain content" }
@@ -243,7 +314,9 @@ internal class ResponsesToolCalling(
                 put("call_id", item.id)
                 put("name", item.name)
                 put("arguments", item.arguments.toJson().toString())
+                signatures[item.id]?.let { put("thought_signature", it) }
             }
+            is AiReasoningItem -> error("Opaque input must be handled before message serialization")
             is AiToolResult -> {
                 put("type", "function_call_output")
                 put("call_id", item.callId)
@@ -252,8 +325,10 @@ internal class ResponsesToolCalling(
         }
     }
 
-    private class Replay(val mapped: List<AiConversationItem>, val wire: List<JsonObject>)
+    private class Replay(val model: AiModel, val mapped: List<AiConversationItem>, val wire: List<JsonObject>)
 }
+
+private const val SIGNATURES = "perplexity_call_signatures"
 
 internal fun JsonObject.text(key: String): String? =
     (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content

@@ -1,10 +1,12 @@
 package `in`.hrup.aiclient.infrastructure.providers.deepseek
 
 import `in`.hrup.aiclient.AiProviderId
+import `in`.hrup.aiclient.infrastructure.catalog.adapterCapabilities
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesReasoning
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolCalling
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolDialect
+import `in`.hrup.aiclient.infrastructure.providers.text.forProvider
 import `in`.hrup.aiclient.infrastructure.providers.text.hasToolConversation
 import `in`.hrup.aiclient.infrastructure.providers.text.ProviderResponseException
 import `in`.hrup.aiclient.infrastructure.providers.text.TextProviderHttp
@@ -54,10 +56,8 @@ class DeepSeekResponsesProvider internal constructor(
 
     private val endpoint = endpoint ?: DEFAULT_ENDPOINT
 
-    override fun toolCapabilities(model: AiModel): AiToolCapabilities {
-        val supported = model.id == "deepseek-flash" || model.id == "deepseek-v4-pro"
-        return AiToolCapabilities(structuredOutput = supported, nativeToolCalling = supported, streamingToolCalling = supported)
-    }
+    override fun toolCapabilities(model: AiModel): AiToolCapabilities =
+        AiProviderId.DEEPSEEK.adapterCapabilities(model)
 
     private val streamingHttp = TextProviderHttp("DeepSeek", transport, this.endpoint, apiKey, maxOutputTokens, AiProviderId.DEEPSEEK)
     private val json get() = streamingHttp.json
@@ -66,12 +66,23 @@ class DeepSeekResponsesProvider internal constructor(
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
 
     private fun toolAdapter(maxContextBytes: Int? = null) =
-        ResponsesToolCalling(streamingHttp, ResponsesToolDialect.DEEPSEEK, maxContextBytes)
+        ResponsesToolCalling(streamingHttp, ResponsesToolDialect.DEEPSEEK, maxContextBytes, missingPlainOutput = { _, streaming ->
+            if (streaming) {
+                val message = "DeepSeek response is missing output text"
+                val cause = ProviderResponseException(provider, status, requestId, null, message)
+                throw DeepSeekResponsesException(message, status, requestId, cause = cause)
+            }
+            throw DeepSeekResponsesException("DeepSeek response is missing an output message", status, requestId)
+        }) { plain, streaming ->
+            val structured = plain.responseFormat?.let(::JsonStructuredOutput)
+            json.encodeToString(plain.toPayload(structured).copy(stream = streaming))
+        }
 
     override suspend fun generate(request: AiRequest): AiResponse {
-        if (request.hasToolConversation()) return toolAdapter().generate(request)
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toPayload(structured)
+        val effective = request.forProvider(AiProviderId.DEEPSEEK)
+        if (effective.hasToolConversation() || effective.includeReasoning) return toolAdapter().generate(effective)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toPayload(structured)
         val response = transport.execute(endpoint) {
             method = HttpMethod.Post
             bearerAuth(apiKey)
@@ -137,12 +148,13 @@ class DeepSeekResponsesProvider internal constructor(
     }
 
     override fun stream(request: AiRequest): Flow<AiStreamEvent> = flow {
-        if (request.hasToolConversation()) {
-            emitAll(toolAdapter().stream(request))
+        val effective = request.forProvider(AiProviderId.DEEPSEEK)
+        if (effective.hasToolConversation() || effective.includeReasoning) {
+            emitAll(toolAdapter().stream(effective))
             return@flow
         }
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toPayload(structured).copy(stream = true)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toPayload(structured).copy(stream = true)
         emitAll(streamingHttp.streamResponses(json.encodeToString(payload), structured, metadataTypes).catch { cause ->
             if (cause !is ProviderResponseException) throw cause
             throw DeepSeekResponsesException(

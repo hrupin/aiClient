@@ -22,6 +22,7 @@ kotlin {
         val liveTextTestPackage = "in.hrup.aiclient.infrastructure.providers"
         val integrationTests = mapOf(
             "openAiIntegrationTest" to "$openAiTestPackage.OpenAiLiveIntegrationTest",
+            "openAiSequentialToolsIntegrationTest" to "$openAiTestPackage.OpenAiSequentialToolsIntegrationTest",
             "openAiVisionIntegrationTest" to "$openAiTestPackage.OpenAiVisionIntegrationTest",
             "providerVisionIntegrationTest" to "$openAiTestPackage.ProviderVisionIntegrationTest",
             "bflIntegrationTest" to "$liveTextTestPackage.bfl.BflLiveIntegrationTest",
@@ -50,6 +51,11 @@ kotlin {
                 classpath = compilation.output.allOutputs + compilation.runtimeDependencyFiles
                 filter.includeTestsMatching(testClass)
                 testLogging.showStandardStreams = true
+                if (taskName == "mcpToolsIntegrationTest" || taskName == "openAiRemoteMcpIntegrationTest") {
+                    for (setting in listOf("aiMcpUrl", "aiMcpServerLabel")) {
+                        providers.gradleProperty(setting).orNull?.let { systemProperty(setting, it) }
+                    }
+                }
                 if (taskName == "providerMatrixIntegrationTest") {
                     reports.junitXml.isOutputPerTestCase = true
                     providers.gradleProperty("aiMcpUrl").orNull?.let { systemProperty("aiMcpUrl", it) }

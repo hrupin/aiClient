@@ -1,9 +1,12 @@
 package `in`.hrup.aiclient.infrastructure.providers.perplexity
 
+import `in`.hrup.aiclient.AiProviderId
+import `in`.hrup.aiclient.infrastructure.catalog.adapterCapabilities
 import `in`.hrup.aiclient.infrastructure.http.HttpTransport
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolCalling
 import `in`.hrup.aiclient.infrastructure.providers.text.ResponsesToolDialect
 import `in`.hrup.aiclient.infrastructure.providers.text.TextMessage
+import `in`.hrup.aiclient.infrastructure.providers.text.forProvider
 import `in`.hrup.aiclient.infrastructure.providers.text.hasToolConversation
 import `in`.hrup.aiclient.infrastructure.providers.text.TextProviderHttp
 import `in`.hrup.aiclient.infrastructure.providers.text.generateResponses
@@ -32,14 +35,16 @@ class PerplexityAgentProvider internal constructor(
     apiKey: String,
     endpoint: String?,
     maxOutputTokens: Int?,
+    private val store: Boolean? = null,
 ) : StreamingAiProvider, AiToolCapableProvider {
+    internal constructor(transport: HttpTransport, apiKey: String, endpoint: String?, maxOutputTokens: Int?) :
+        this(transport, apiKey, endpoint, maxOutputTokens, null)
+
     constructor(transport: HttpTransport, apiKey: String, endpoint: String = DEFAULT_ENDPOINT) :
         this(transport, apiKey, endpoint, null)
 
-    override fun toolCapabilities(model: AiModel): AiToolCapabilities {
-        val native = model.id == "anthropic/claude-sonnet-5-5"
-        return AiToolCapabilities(structuredOutput = true, nativeToolCalling = native, streamingToolCalling = native)
-    }
+    override fun toolCapabilities(model: AiModel): AiToolCapabilities =
+        AiProviderId.PERPLEXITY.adapterCapabilities(model)
 
     private val http = TextProviderHttp("Perplexity", transport, endpoint ?: DEFAULT_ENDPOINT, apiKey, maxOutputTokens)
     private val metadataTypes = setOf("reasoning", "search_results")
@@ -47,21 +52,26 @@ class PerplexityAgentProvider internal constructor(
     override fun openToolSession(maxContextBytes: Int): StreamingAiProvider = toolAdapter(maxContextBytes)
 
     private fun toolAdapter(maxContextBytes: Int? = null) =
-        ResponsesToolCalling(http, ResponsesToolDialect.PERPLEXITY, maxContextBytes, ::builtInTools)
+        ResponsesToolCalling(http, ResponsesToolDialect.PERPLEXITY, maxContextBytes, builtInTools = ::builtInTools, store = store) { plain, streaming ->
+            val structured = plain.responseFormat?.let(::JsonStructuredOutput)
+            http.json.encodeToString(plain.toPayload(structured).copy(stream = streaming))
+        }
 
     override suspend fun generate(request: AiRequest): AiResponse {
-        if (request.hasToolConversation()) return toolAdapter().generate(request)
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toPayload(structured)
+        val effective = request.forProvider(AiProviderId.PERPLEXITY)
+        if (effective.hasToolConversation() || effective.includeReasoning) return toolAdapter().generate(effective)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toPayload(structured)
         return http.generateResponses(http.json.encodeToString(payload), structured, metadataTypes)
     }
     override fun stream(request: AiRequest): Flow<AiStreamEvent> = flow {
-        if (request.hasToolConversation()) {
-            emitAll(toolAdapter().stream(request))
+        val effective = request.forProvider(AiProviderId.PERPLEXITY)
+        if (effective.hasToolConversation() || effective.includeReasoning) {
+            emitAll(toolAdapter().stream(effective))
             return@flow
         }
-        val structured = request.responseFormat?.let(::JsonStructuredOutput)
-        val payload = request.toPayload(structured).copy(stream = true)
+        val structured = effective.responseFormat?.let(::JsonStructuredOutput)
+        val payload = effective.toPayload(structured).copy(stream = true)
         emitAll(http.streamResponses(http.json.encodeToString(payload), structured, metadataTypes))
     }
 
@@ -73,6 +83,7 @@ class PerplexityAgentProvider internal constructor(
             model = model.id,
             input = input,
             tools = builtInTools(model),
+            store = store,
             responseFormat = structured?.let {
                 PerplexityFormat("json_schema", PerplexitySchema(requireNotNull(responseFormat).name, it.definition))
             },
@@ -88,6 +99,7 @@ private data class PerplexityRequest(
     @SerialName("response_format") val responseFormat: PerplexityFormat? = null,
     val stream: Boolean = false,
     @SerialName("max_output_tokens") val maxOutputTokens: Int? = null,
+    val store: Boolean? = null,
 )
 
 @Serializable

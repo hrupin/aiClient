@@ -9,12 +9,10 @@ CASES = {
     "bufferedWithoutSchema": "Обычный / текст",
     "bufferedWithSchema": "Обычный / JSON Schema",
     "streamingWithoutSchema": "Поток / текст",
-    "streamingWithSchema": "Поток / JSON Schema",
+    "mcpBufferedWithoutSchema": "MCP с результатом",
+    "applicationToolRoundTrip": "Внешний инструмент с результатом",
+    "image": "Изображение",
 }
-CASES.update({
-    "mcp" + method[0].upper() + method[1:]: "MCP / " + title
-    for method, title in CASES.items()
-})
 
 
 def summarize(case):
@@ -23,9 +21,14 @@ def summarize(case):
         failed = case.find("error")
     if failed is not None:
         message = failed.get("message", "").split("\n", 1)[0]
-        return "FAIL", message.partition(": ")[2] or message
+        reason = message.partition(": ")[2] or message
+        stats = re.search(r"POST=\d+ reserved_micro_usd=\d+", case.findtext("system-out") or "")
+        return "FAIL", f"{reason} | {stats.group()}" if stats else reason
     if case.find("skipped") is not None:
-        return "SKIP", ""
+        reason = (case.findtext("system-out") or "").strip()
+        if "не поддерживается" in reason:
+            return "не поддерживается", ""
+        return "не проверено", reason.removeprefix("не проверено: ")
     return "PASS", (case.findtext("system-out") or "").strip()
 
 
@@ -33,11 +36,11 @@ def read_results(directory):
     results = {}
     for report in sorted(directory.glob("TEST-*.xml")):
         for case in ElementTree.parse(report).getroot().iter("testcase"):
-            match = re.fullmatch(r"([^\[]+)\[([^\]]+)\]", case.get("name", ""))
+            match = re.fullmatch(r"([^\[]+)\[([^\]]+)\](?:\[jvm\])?", case.get("name", ""))
             if match:
                 method, label = match.groups()
                 provider, separator, model = label.partition("/")
-                if method in CASES and separator:
+                if method in CASES and separator and (provider == "BFL") == (method == "image"):
                     results[provider, model, method] = summarize(case)
     return results
 
@@ -47,7 +50,9 @@ def print_table(results):
     totals = Counter()
     for provider, model in dict.fromkeys((provider, model) for provider, model, _ in results):
         for method, title in CASES.items():
-            status, result = results.get((provider, model, method), ("NOT RUN", ""))
+            if (provider, model, method) not in results:
+                continue
+            status, result = results[provider, model, method]
             totals[status] += 1
             result = " ".join(result.split())
             if len(result) > 80:
@@ -62,7 +67,7 @@ def print_table(results):
             print("-+-".join("-" * width for width in widths))
     print(
         f"\nВсего {sum(totals.values())} — PASS {totals['PASS']}, FAIL {totals['FAIL']}, "
-        f"SKIP {totals['SKIP']}, NOT RUN {totals['NOT RUN']}",
+        f"не проверено {totals['не проверено']}, не поддерживается {totals['не поддерживается']}",
     )
 
 

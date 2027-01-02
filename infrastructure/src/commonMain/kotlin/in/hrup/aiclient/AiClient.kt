@@ -41,6 +41,10 @@ import kotlinx.coroutines.flow.flow
 class AiClient(private val httpClient: HttpClient, private val config: AiClientConfig) {
     private val mcpDiscovery = McpToolDiscovery(HttpTransport(httpClient), config.mcpServers, config.mcpToolOptions)
 
+    /** Bundled models in catalog order for providers with a configured API key. */
+    val availableModelsByProvider: Map<AiProviderId, List<AiCatalogModel>>
+        get() = AiCatalog.modelsByProvider.filterKeys { configuredApiKey(it) != null }
+
     /** Catalog capabilities for application-managed turns. Does not require a key or contact a provider. */
     fun capabilities(provider: AiProviderId = config.defaultProvider, model: String? = null): AiToolCapabilities =
         provider.directCapabilities(AiModel(model ?: config.providers[provider]?.defaultModel ?: provider.defaultModelId))
@@ -65,7 +69,7 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
         val provider = AiProviderId.BFL
         val settings = config.providers[provider]
         validateStore(provider, settings)
-        val key = apiKey(provider, settings)
+        val key = apiKey(provider)
         val transport = HttpTransport(httpClient)
         val adapter = settings?.endpoint?.let { BflImageProvider(transport, key, it) }
             ?: BflImageProvider(transport, key)
@@ -152,7 +156,7 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
         val settings = config.providers[provider]
         require(provider != AiProviderId.BFL) { "BFL image generation is available through generateImage()" }
         validateStore(provider, settings)
-        val key = apiKey(provider, settings)
+        val key = apiKey(provider)
         val endpoint = settings?.endpoint
         val maxOutputTokens = settings?.maxOutputTokens
         return when (provider) {
@@ -166,8 +170,11 @@ class AiClient(private val httpClient: HttpClient, private val config: AiClientC
         }
     }
 
-    private fun apiKey(provider: AiProviderId, settings: AiProviderConfig?): String =
-        settings?.apiKey?.takeIf(String::isNotBlank) ?: throw MissingAiApiKeyException(provider)
+    private fun configuredApiKey(provider: AiProviderId): String? =
+        config.providers[provider]?.apiKey?.takeIf(String::isNotBlank)
+
+    private fun apiKey(provider: AiProviderId): String =
+        configuredApiKey(provider) ?: throw MissingAiApiKeyException(provider)
 
     private fun validateStore(provider: AiProviderId, settings: AiProviderConfig?) {
         require(settings?.store == null || provider == AiProviderId.OPENAI ||

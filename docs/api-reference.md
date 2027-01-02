@@ -43,6 +43,46 @@ container when it already owns transport configuration.
 supplying API keys, or making network requests. Access to a listed model
 depends on the provider and your account.
 
+`AiClient.availableModelsByProvider: Map<AiProviderId, List<AiCatalogModel>>`
+contains each provider whose `AiClientConfig.providers` entry has a nonblank
+`apiKey`. An absent entry, a null key, an empty key or a whitespace-only key
+omits that provider from the map. BFL follows the same rule. The result uses
+the catalog's provider order and each provider's original list of model
+objects. A configured `defaultModel` or `endpoint` does not change this list.
+The lookup is local. The presence of a key gives no guarantee of account
+access to individual models.
+
+Use the same injected client for both the configured catalog and the
+capability lookup. Here an agent requests JSON for the models that support
+native function calls and structured output. This excludes `perplexity/sonar`
+and all BFL image models.
+
+```kotlin
+import `in`.hrup.aiclient.AiClient
+import `in`.hrup.aiclient.toJson
+
+fun agentModelsJson(ai: AiClient): String {
+    val models = ai.availableModelsByProvider.values.flatten().filter { model ->
+        val caps = ai.capabilities(model.provider, model.modelId)
+        caps.nativeToolCalling && caps.structuredOutput
+    }
+    return models.toJson()
+}
+```
+
+The existing map and list `toJson()` extensions preserve the catalog format.
+With only DeepSeek configured, `ai.availableModelsByProvider.toJson()` returns
+
+```json
+{"DEEPSEEK":[{"modelId":"deepseek-flash","provider":"DEEPSEEK","key":"deepseek:deepseek-flash"},{"modelId":"deepseek-v4-pro","provider":"DEEPSEEK","key":"deepseek:deepseek-v4-pro"}]}
+```
+
+With no nonblank keys it returns
+
+```json
+{}
+```
+
 Each `AiCatalogModel` carries both the `provider` and `modelId`, so the
 selected entry has everything needed to specify the provider and model.
 

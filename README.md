@@ -14,7 +14,7 @@ MCP behavior, and error handling.
 
 ## Contents
 
-- [Installation](#installation) · [What's new in 0.1.16](#whats-new-in-0116) · [Upgrading from 0.1.15](#upgrading-from-0115)
+- [Installation](#installation) · [What's new in 0.1.17](#whats-new-in-0117) · [What's new in 0.1.16](#whats-new-in-0116) · [Upgrading from 0.1.15](#upgrading-from-0115)
 - [Dependency injection](#dependency-injection) · [Model catalog](#model-catalog) · [Choosing a fallback model](#choosing-a-fallback-model)
 - [Four generation modes](#four-generation-modes) · [Conversation history](#conversation-roles-and-history) · [Provider logging](#final-results-and-provider-logging)
 - [Application-managed tools](#application-managed-tools) · [Local MCP](#local-mcp-and-request-scoped-tools)
@@ -36,12 +36,12 @@ sourceControl {
 
 In a JVM or Android consumer's `build.gradle.kts`, use the dependency below.
 For KMP, put the same `implementation` line in `commonMain.dependencies`.
-Gradle requires the tag `0.1.16` (no `v` prefix). Git installation will
+Gradle matches the Git tag `v0.1.17` exactly. Git installation will
 resolve once that tag is published.
 
 ```kotlin
 dependencies {
-    implementation("in.hrup.aiclient:infrastructure:0.1.16")
+    implementation("in.hrup.aiclient:infrastructure:v0.1.17")
 }
 ```
 
@@ -50,7 +50,13 @@ the published artifact `in.hrup.aiclient:kmp`. Git uses the Gradle project
 name `infrastructure`. The published client includes `core` transitively.
 For domain models and contracts alone, use `in.hrup.aiclient:core`.
 
-Maven Central currently provides `implementation("in.hrup.aiclient:kmp:0.1.15")`. Version `0.1.16` will be available after publication.
+Maven Central currently provides `implementation("in.hrup.aiclient:kmp:0.1.15")`.
+
+## What's new in 0.1.17
+
+`AiClient.availableModelsByProvider` lists catalog models for providers
+with a configured API key. Use it to populate a model picker or select
+models for an agent. [Model catalog](#model-catalog)
 
 ## What's new in 0.1.16
 
@@ -129,7 +135,39 @@ keys for the providers your application uses. A missing or blank key raises
 
 ### Model catalog
 
-Read the bundled catalog without credentials or network access.
+Use the `AiClient` from your dependency container to list models for providers
+with a nonblank API key, including BFL. `ai.availableModelsByProvider` keeps
+the provider order, model order and model objects from `AiCatalog.modelsByProvider`.
+It reads the bundled catalog without contacting providers. A configured key
+does not guarantee that the account can use every listed model.
+
+This example selects models for an agent that needs native tool calls and
+structured output. The filter excludes `perplexity/sonar` and all BFL models.
+
+```kotlin
+import `in`.hrup.aiclient.AiCatalogModel
+import `in`.hrup.aiclient.AiClient
+
+fun modelsForAgent(ai: AiClient): List<AiCatalogModel> =
+    ai.availableModelsByProvider.values.flatten().filter { model ->
+        val caps = ai.capabilities(model.provider, model.modelId)
+        caps.nativeToolCalling && caps.structuredOutput
+    }
+```
+
+With only a DeepSeek key configured, `ai.availableModelsByProvider.toJson()` returns
+
+```json
+{"DEEPSEEK":[{"modelId":"deepseek-flash","provider":"DEEPSEEK","key":"deepseek:deepseek-flash"},{"modelId":"deepseek-v4-pro","provider":"DEEPSEEK","key":"deepseek:deepseek-v4-pro"}]}
+```
+
+With no configured keys it returns
+
+```json
+{}
+```
+
+To read the full catalog independently of client configuration, use `AiCatalog`.
 
 ```kotlin
 import `in`.hrup.aiclient.AiCatalog
